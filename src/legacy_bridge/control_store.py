@@ -17,7 +17,10 @@ class ControlStore(ABC):
     @abstractmethod
     async def close(self) -> None: ...
     @abstractmethod
-    async def put(self, kind: str, record_id: str, value: dict[str, Any], *, insert_only: bool = False) -> None: ...
+    async def put(
+        self, kind: str, record_id: str, value: dict[str, Any], *, insert_only: bool = False,
+        expected_revision: int | None = None,
+    ) -> None: ...
     @abstractmethod
     async def get(self, kind: str, record_id: str) -> dict[str, Any] | None: ...
     @abstractmethod
@@ -39,11 +42,18 @@ class InMemoryControlStore(ControlStore):
     async def start(self) -> None: return None
     async def close(self) -> None: return None
 
-    async def put(self, kind: str, record_id: str, value: dict[str, Any], *, insert_only: bool = False) -> None:
+    async def put(
+        self, kind: str, record_id: str, value: dict[str, Any], *, insert_only: bool = False,
+        expected_revision: int | None = None,
+    ) -> None:
         async with self.lock:
             key = (kind, record_id)
             if insert_only and key in self.records:
                 raise ValueError("Record already exists")
+            if expected_revision is not None:
+                current = self.records.get(key)
+                if current is None or int(current.get("revision", -1)) != expected_revision:
+                    raise ValueError("Record revision conflict")
             self.records[key] = json.loads(json.dumps(value))
 
     async def get(self, kind: str, record_id: str) -> dict[str, Any] | None:
@@ -90,17 +100,29 @@ class PostgresControlStore(ControlStore):
         assert self.pool is not None
         return self.pool
 
-    async def put(self, kind: str, record_id: str, value: dict[str, Any], *, insert_only: bool = False) -> None:
-        query = (
-            "INSERT INTO bridge_control_records(kind,id,payload) VALUES($1,$2,$3::jsonb)"
-            if insert_only else
-            """INSERT INTO bridge_control_records(kind,id,payload) VALUES($1,$2,$3::jsonb)
-               ON CONFLICT(kind,id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now()"""
+    async def put(
+        self, kind: str, record_id: str, value: dict[str, Any], *, insert_only: bool = False,
+        expected_revision: int | None = None,
+    ) -> None:
+        if expected_revision is None:
+            query = (
+                "INSERT INTO bridge_control_records(kind,id,payload) VALUES($1,$2,$3::jsonb)"
+                if insert_only else
+                """INSERT INTO bridge_control_records(kind,id,payload) VALUES($1,$2,$3::jsonb)
+                   ON CONFLICT(kind,id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now()"""
+            )
+            try:
+                await self._pool().execute(query, kind, record_id, json.dumps(value))
+            except asyncpg.UniqueViolationError as exc:
+                raise ValueError("Record already exists") from exc
+            return
+        result = await self._pool().execute(
+            """UPDATE bridge_control_records SET payload=$3::jsonb,updated_at=now()
+               WHERE kind=$1 AND id=$2 AND (payload->>'revision')::int=$4""",
+            kind, record_id, json.dumps(value), expected_revision,
         )
-        try:
-            await self._pool().execute(query, kind, record_id, json.dumps(value))
-        except asyncpg.UniqueViolationError as exc:
-            raise ValueError("Record already exists") from exc
+        if result != "UPDATE 1":
+            raise ValueError("Record revision conflict")
 
     @staticmethod
     def _decode(row: Any) -> dict[str, Any]:

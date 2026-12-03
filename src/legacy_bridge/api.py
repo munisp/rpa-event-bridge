@@ -245,7 +245,7 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
     docs_url = "/docs" if config.docs_enabled else None
     app = FastAPI(
         title="Legacy Event Bridge API",
-        version="3.1.0",
+        version="3.2.0",
         docs_url=docs_url,
         redoc_url=None,
         openapi_url="/openapi.json" if config.docs_enabled else None,
@@ -369,6 +369,8 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
             "documents": runtime.config.documents.enabled,
             "document_formats": ["pdf", "docx", "doc"],
             "document_governance": hasattr(runtime, "control_plane"),
+            "document_training": runtime.config.documents.enabled and hasattr(runtime, "control_plane"),
+            "event_actions": runtime.config.actions.enabled,
             "control_plane": hasattr(runtime, "control_plane"),
             "oidc": runtime.config.access.oidc.enabled,
             "notifications": runtime.config.notifications.enabled,

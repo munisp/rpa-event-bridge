@@ -4,10 +4,11 @@ import {
   Inbox, LoaderCircle, Plus, RefreshCw, Save, ShieldCheck, Upload, X,
 } from 'lucide-react'
 import type { BridgeClient, ControlData, ControlRecord } from '@/lib/bridge-api'
+import TrainingStudio from './TrainingStudio'
 
 type Notify = (message: string, tone?: 'success' | 'error') => void
 type Run = (path: string, body: unknown, success: string) => Promise<Record<string, any> | null>
-type Tab = 'jobs' | 'review' | 'schemas' | 'profiles'
+type Tab = 'jobs' | 'review' | 'training' | 'schemas' | 'profiles'
 
 interface Props {
   data: ControlData; client: BridgeClient | null; demo: boolean; actor: string
@@ -72,6 +73,7 @@ export default function DocumentWorkspace(props: Props) {
   const tabs: Array<{ id: Tab; label: string; count: number }> = [
     { id: 'jobs', label: 'Jobs', count: jobs.length },
     { id: 'review', label: 'Review', count: reviews.filter(item => ['pending', 'corrected'].includes(item.status)).length },
+    { id: 'training', label: 'Training Studio', count: data.trainingSamples.length },
     { id: 'schemas', label: 'Canonical schemas', count: schemas.length },
     { id: 'profiles', label: 'Client profiles', count: profiles.length },
   ]
@@ -88,6 +90,7 @@ export default function DocumentWorkspace(props: Props) {
     <div className="document-tabs" role="tablist" aria-label="Document intelligence views">{tabs.map(item => <button key={item.id} role="tab" aria-selected={tab === item.id} className={tab === item.id ? 'active' : ''} onClick={() => setTab(item.id)}>{item.label}<span>{item.count}</span></button>)}</div>
     {tab === 'jobs' && <JobsPanel jobs={jobs} selected={selectedJob} onSelect={setSelectedJob} onReview={openReview} />}
     {tab === 'review' && <ReviewPanel {...props} selected={selectedReview} onSelect={setSelectedReview} />}
+    {tab === 'training' && <TrainingStudio {...props} />}
     {tab === 'schemas' && <SchemasPanel {...props} schemas={schemas} />}
     {tab === 'profiles' && <ProfilesPanel {...props} profiles={profiles} />}
     {intakeOpen && <IntakeDialog {...props} schemas={schemas} profiles={profiles} onClose={() => setIntakeOpen(false)} />}

@@ -7,8 +7,9 @@ import {
 } from 'lucide-react'
 import type { AuthUser, BridgeClient, BridgeData, ControlData, ControlRecord, FieldMapping, LiveEvent } from '@/lib/bridge-api'
 import DocumentWorkspace from './DocumentWorkspace'
+import ActionWorkspace from './ActionWorkspace'
 
-export type ControlView = 'preflight' | 'designer' | 'studio' | 'inbox' | 'live' | 'notifications' | 'catalog' | 'capture' | 'reconciliation' | 'sessions' | 'promotion' | 'documents' | 'adapters'
+export type ControlView = 'preflight' | 'designer' | 'studio' | 'inbox' | 'live' | 'notifications' | 'actions' | 'catalog' | 'capture' | 'reconciliation' | 'sessions' | 'promotion' | 'documents' | 'adapters'
 
 type Notify = (message: string, tone?: 'success' | 'error') => void
 interface Props {
@@ -61,6 +62,7 @@ export default function ControlWorkspace(props: Props) {
     case 'inbox': return <RecoveryInbox {...shared} />
     case 'live': return <LiveOperations {...shared} />
     case 'notifications': return <Notifications {...shared} />
+    case 'actions': return <ActionWorkspace {...shared} />
     case 'catalog': return <Catalog {...shared} />
     case 'capture': return <Capture {...shared} />
     case 'reconciliation': return <Reconciliation {...shared} />

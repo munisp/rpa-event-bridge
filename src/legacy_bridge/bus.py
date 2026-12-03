@@ -24,6 +24,15 @@ Handler = Callable[[RouteConfig, BridgeEvent], Awaitable[Outcome]]
 
 
 class EventBus(ABC):
+    action_observer: Callable[[BridgeEvent], Awaitable[None]] | None = None
+
+    def observe_action(self, event: BridgeEvent) -> None:
+        """Schedule business-action matching outside the event-delivery hot path."""
+        if self.action_observer is None:
+            return
+        task = asyncio.create_task(self.action_observer(event))
+        task.add_done_callback(lambda item: item.exception() if not item.cancelled() else None)
+
     @abstractmethod
     async def start(self) -> None: ...
 
@@ -87,6 +96,7 @@ class NatsEventBus(EventBus):
             event.to_bytes(),
             headers={"Nats-Msg-Id": event.event_id, **propagation_headers()},
         )
+        self.observe_action(event)
 
     async def publish_dead_letter(self, route: RouteConfig, event: BridgeEvent, error: str) -> None:
         assert self.js is not None
@@ -172,6 +182,7 @@ class InMemoryEventBus(EventBus):
     async def publish(self, event: BridgeEvent) -> None:
         trace_attributes(bridge_event_id=event.event_id, bridge_event_type=event.event_type)
         await self.queues[self.subject_for(self.prefix, event)].put(event)
+        self.observe_action(event)
 
     async def publish_dead_letter(self, route: RouteConfig, event: BridgeEvent, error: str) -> None:
         self.dead_letters.append((route.name, event, error))

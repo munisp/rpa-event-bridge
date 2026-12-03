@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from types import SimpleNamespace
@@ -49,11 +50,23 @@ async def test_migrations_and_postgres_control_store_round_trip(tmp_path):
         await control.delete("human_task", record_id)
         assert await control.get("human_task", record_id) is None
 
+        optimistic_id = f"revision-probe-{suffix}"
+        await control.put("revision_probe", optimistic_id, {"probe_id": optimistic_id, "revision": 0}, insert_only=True)
+        await control.put(
+            "revision_probe", optimistic_id, {"probe_id": optimistic_id, "revision": 1}, expected_revision=0,
+        )
+        with pytest.raises(ValueError, match="revision conflict"):
+            await control.put(
+                "revision_probe", optimistic_id, {"probe_id": optimistic_id, "revision": 1}, expected_revision=0,
+            )
+        assert (await control.get("revision_probe", optimistic_id))["revision"] == 1
+
         # Exercise document policy/job serialization and active-version resolution
         # through the real PostgreSQL store, not only the in-memory test double.
         runtime = SimpleNamespace(
             config=AppConfig.model_validate({
                 "bus": {"mode": "memory"},
+                "actions": {"enabled": True},
                 "documents": {"repository_dir": str(tmp_path / "documents")},
                 "routes": [{
                     "name": "documents", "event_type": "document.analyzed", "source": "custom_app",
@@ -93,5 +106,25 @@ async def test_migrations_and_postgres_control_store_round_trip(tmp_path):
         completed = await service.update_document_job(event.event_id, "completed", result_event_id=f"result-{suffix}")
         assert completed.status == "completed" and completed.completed_at is not None
         assert any(item.job_id == job.job_id for item in await service.list_document_jobs())
+
+        rule = await service.save_action_rule("developer", **{
+            "rule_id": f"postgres-actions-{suffix}", "name": "PostgreSQL action lease",
+            "event_patterns": ["document.approved"], "payload_allowlist": ["client_id"],
+            "steps": [{"step_id": "notify", "name": "Notify", "kind": "webhook",
+                       "destination": "https://actions.example.test/hook"}],
+        })
+        await service.activate_action_rule(rule.rule_id, "approver")
+        action_event = BridgeEvent(
+            event_id=f"action-event-{suffix}", event_type="document.approved", origin="custom_app",
+            source_record_id=record_id, source_version="2", payload={"client_id": profile.client_id},
+        )
+        action_run = (await service.enqueue_actions(service._bridge_context(action_event)))[0]
+        service._execute_action_run = AsyncMock()
+        first_pass, second_pass = await asyncio.gather(service.dispatch_actions(), service.dispatch_actions())
+        assert len(first_pass) + len(second_pass) == 1
+        assert service._execute_action_run.await_count == 1
+        leased = await service.get_action_run(action_run.run_id)
+        assert leased.status == "running" and leased.lease_owner
+        assert await service.dispatch_actions() == []  # A live lease cannot be claimed by another worker.
     finally:
         await control.close()

@@ -28,7 +28,7 @@ def parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name)
         command.add_argument("--config", required=True)
         if name == "run":
-            command.add_argument("--workload", choices=["all", "listeners", "documents", "api"], default="all")
+            command.add_argument("--workload", choices=["all", "listeners", "documents", "api", "actions"], default="all")
             command.add_argument(
                 "--platform", action="append", default=None,
                 help="Serve only this registered platform; repeat for multiple platforms",

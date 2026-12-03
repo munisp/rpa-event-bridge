@@ -49,6 +49,19 @@ notifications:
   smtp_username_env: BRIDGE_SMTP_USERNAME
   smtp_password_env: BRIDGE_SMTP_PASSWORD
   from_address: bridge@example.com
+# Business actions are durable and at-least-once. Run --workload actions as a separate pool.
+actions:
+  enabled: false
+  dispatch_interval_seconds: 1
+  lease_seconds: 120
+  dispatch_batch_size: 100
+  worker_concurrency: 4
+  per_client_concurrency: 2
+  per_destination_concurrency: 2
+  max_step_attempts: 10
+  max_backoff_seconds: 300
+  # Exact HTTPS hostnames only; do not use wildcard suffix matching.
+  allowed_hosts: []
 preflight:
   online_timeout_seconds: 5
   allowed_hosts: []

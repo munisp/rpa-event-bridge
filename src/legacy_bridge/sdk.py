@@ -363,6 +363,66 @@ class LegacyBridgeClient:
     def reject_document(self, review_id: str, resolution: str, *, actor: str = "") -> dict[str, Any]:
         return self.control_post(f"documents/{review_id}/reject", {"resolution": resolution, "actor": actor})
 
+    def create_training_sample(self, path: str | Path, *, client_id: str, document_type: str, schema_id: str, profile_id: str, schema_version: int | None = None, profile_version: int | None = None, split: str = "training") -> dict[str, Any]:
+        source = Path(path)
+        return self.control_post("documents/training/samples", {
+            "content_base64": base64.b64encode(source.read_bytes()).decode("ascii"),
+            "filename": source.name, "client_id": client_id, "document_type": document_type,
+            "schema_id": schema_id, "schema_version": schema_version,
+            "profile_id": profile_id, "profile_version": profile_version, "split": split,
+        })
+
+    def list_training_samples(self) -> dict[str, Any]:
+        return self.control_get("documents/training/samples")
+
+    def training_content(self, sample_id: str) -> bytes:
+        return self._content(f"/api/v1/control/documents/training/samples/{sample_id}/content")
+
+    def annotate_training_sample(self, sample_id: str, expected_fields: dict[str, Any], *, accepted_aliases: dict[str, list[str]] | None = None, rejected_aliases: dict[str, list[str]] | None = None, absent_fields: list[str] | None = None, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/training/samples/{sample_id}/annotate", {
+            "expected_fields": expected_fields, "accepted_aliases": accepted_aliases or {},
+            "rejected_aliases": rejected_aliases or {}, "absent_fields": absent_fields or [], "actor": actor,
+        })
+
+    def build_training_revision(self, sample_id: str, *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/training/samples/{sample_id}/revision", {"actor": actor})
+
+    def evaluate_training_policy(self, evaluation: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("documents/training/evaluations", evaluation)
+
+    def list_document_evaluations(self) -> dict[str, Any]:
+        return self.control_get("documents/training/evaluations")
+
+    def save_action_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("actions/rules", rule)
+
+    def list_action_rules(self) -> dict[str, Any]:
+        return self.control_get("actions/rules")
+
+    def activate_action_rule(self, rule_id: str, *, version: int | None = None, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"actions/rules/{rule_id}/activate", {"version": version, "actor": actor})
+
+    def preview_actions(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("actions/preview", {"event_type": event_type, "payload": payload})
+
+    def list_action_runs(self, *, status: str | None = None) -> dict[str, Any]:
+        return self.control_get("actions/runs", status=status)
+
+    def get_action_run(self, run_id: str) -> dict[str, Any]:
+        return self.control_get(f"actions/runs/{run_id}")
+
+    def dispatch_actions(self) -> dict[str, Any]:
+        return self.control_post("actions/dispatch")
+
+    def approve_action_run(self, run_id: str, *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"actions/runs/{run_id}/approve", {"actor": actor})
+
+    def replay_action_run(self, run_id: str, *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"actions/runs/{run_id}/replay", {"actor": actor})
+
+    def cancel_action_run(self, run_id: str, *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"actions/runs/{run_id}/cancel", {"actor": actor})
+
     def suggest_selector(self, suggestion: dict[str, Any]) -> dict[str, Any]:
         return self.control_post("selectors", suggestion)
 
@@ -675,6 +735,66 @@ class AsyncLegacyBridgeClient:
 
     async def reject_document(self, review_id: str, resolution: str, *, actor: str = "") -> dict[str, Any]:
         return await self.control_post(f"documents/{review_id}/reject", {"resolution": resolution, "actor": actor})
+
+    async def create_training_sample(self, path: str | Path, *, client_id: str, document_type: str, schema_id: str, profile_id: str, schema_version: int | None = None, profile_version: int | None = None, split: str = "training") -> dict[str, Any]:
+        source = Path(path)
+        return await self.control_post("documents/training/samples", {
+            "content_base64": base64.b64encode(source.read_bytes()).decode("ascii"),
+            "filename": source.name, "client_id": client_id, "document_type": document_type,
+            "schema_id": schema_id, "schema_version": schema_version,
+            "profile_id": profile_id, "profile_version": profile_version, "split": split,
+        })
+
+    async def list_training_samples(self) -> dict[str, Any]:
+        return await self.control_get("documents/training/samples")
+
+    async def training_content(self, sample_id: str) -> bytes:
+        return await self._content(f"/api/v1/control/documents/training/samples/{sample_id}/content")
+
+    async def annotate_training_sample(self, sample_id: str, expected_fields: dict[str, Any], *, accepted_aliases: dict[str, list[str]] | None = None, rejected_aliases: dict[str, list[str]] | None = None, absent_fields: list[str] | None = None, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/training/samples/{sample_id}/annotate", {
+            "expected_fields": expected_fields, "accepted_aliases": accepted_aliases or {},
+            "rejected_aliases": rejected_aliases or {}, "absent_fields": absent_fields or [], "actor": actor,
+        })
+
+    async def build_training_revision(self, sample_id: str, *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/training/samples/{sample_id}/revision", {"actor": actor})
+
+    async def evaluate_training_policy(self, evaluation: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("documents/training/evaluations", evaluation)
+
+    async def list_document_evaluations(self) -> dict[str, Any]:
+        return await self.control_get("documents/training/evaluations")
+
+    async def save_action_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("actions/rules", rule)
+
+    async def list_action_rules(self) -> dict[str, Any]:
+        return await self.control_get("actions/rules")
+
+    async def activate_action_rule(self, rule_id: str, *, version: int | None = None, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"actions/rules/{rule_id}/activate", {"version": version, "actor": actor})
+
+    async def preview_actions(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("actions/preview", {"event_type": event_type, "payload": payload})
+
+    async def list_action_runs(self, *, status: str | None = None) -> dict[str, Any]:
+        return await self.control_get("actions/runs", status=status)
+
+    async def get_action_run(self, run_id: str) -> dict[str, Any]:
+        return await self.control_get(f"actions/runs/{run_id}")
+
+    async def dispatch_actions(self) -> dict[str, Any]:
+        return await self.control_post("actions/dispatch")
+
+    async def approve_action_run(self, run_id: str, *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"actions/runs/{run_id}/approve", {"actor": actor})
+
+    async def replay_action_run(self, run_id: str, *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"actions/runs/{run_id}/replay", {"actor": actor})
+
+    async def cancel_action_run(self, run_id: str, *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"actions/runs/{run_id}/cancel", {"actor": actor})
 
     async def suggest_selector(self, suggestion: dict[str, Any]) -> dict[str, Any]:
         return await self.control_post("selectors", suggestion)

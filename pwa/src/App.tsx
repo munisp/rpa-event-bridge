@@ -29,6 +29,7 @@ const controlNav: Array<{ id: ControlView; label: string; icon: typeof Activity;
   { id: 'inbox', label: 'Human inbox', icon: Inbox, detail: 'Owned recovery tasks' },
   { id: 'live', label: 'Live operations', icon: Radio, detail: 'Authenticated event stream' },
   { id: 'notifications', label: 'Notifications', icon: Bell, detail: 'Rules and deliveries' },
+  { id: 'actions', label: 'Event actions', icon: Zap, detail: 'Business triggers and recovery' },
   { id: 'catalog', label: 'Connector catalog', icon: BookOpenCheck, detail: 'SDK manifests and templates' },
   { id: 'capture', label: 'Capture setup', icon: SlidersHorizontal, detail: 'CDC, outbox, files, polling' },
   { id: 'reconciliation', label: 'Reconciliation', icon: ListChecks, detail: 'Resolve field conflicts' },

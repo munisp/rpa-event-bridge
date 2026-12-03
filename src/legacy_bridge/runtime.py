@@ -84,6 +84,7 @@ class BridgeRuntime:
             else PostgresControlStore(config.store)
         )
         self.control_plane = ControlPlaneService(self, control_store)
+        self.bus.action_observer = self.control_plane.observe_bridge_event
         self.engine = SyncEngine(
             self.store, self.bus, self.targets, config.processing, platforms=config.platforms,
             live=self.control_plane,
@@ -124,10 +125,12 @@ class BridgeRuntime:
         self, stop: asyncio.Event, workload: str = "all",
         selected_platforms: set[str] | None = None,
     ) -> None:
-        if workload not in {"all", "listeners", "documents", "api"}:
+        if workload not in {"all", "listeners", "documents", "api", "actions"}:
             raise ValueError(f"Unknown workload: {workload}")
         if workload == "api" and self.api_server is None:
             raise ValueError("The api workload requires api.enabled")
+        if workload == "actions" and not self.config.actions.enabled:
+            raise ValueError("The actions workload requires actions.enabled")
         unknown_platforms = (selected_platforms or set()) - set(self.config.platforms)
         if unknown_platforms:
             raise ValueError(f"Unknown platforms: {sorted(unknown_platforms)}")
@@ -178,6 +181,8 @@ class BridgeRuntime:
                         ))
             if self.config.notifications.enabled:
                 tasks.append(asyncio.create_task(self._notifications(stop), name="notifications"))
+            if self.config.actions.enabled and workload in {"all", "actions"}:
+                tasks.append(asyncio.create_task(self._actions(stop), name="actions"))
             tasks.append(asyncio.create_task(self._heartbeat(stop), name="heartbeat"))
             log.info("Bridge runtime started", extra={"workers": len(tasks), "workload": workload})
             await stop.wait()
@@ -207,6 +212,19 @@ class BridgeRuntime:
             try:
                 await asyncio.wait_for(
                     stop.wait(), timeout=self.config.notifications.dispatch_interval_seconds,
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    async def _actions(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.control_plane.dispatch_actions()
+            except Exception:
+                log.warning("Action dispatch pass failed", exc_info=True)
+            try:
+                await asyncio.wait_for(
+                    stop.wait(), timeout=self.config.actions.dispatch_interval_seconds,
                 )
             except asyncio.TimeoutError:
                 pass

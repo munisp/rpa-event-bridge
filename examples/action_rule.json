@@ -1,0 +1,51 @@
+{
+  "rule_id": "approved-invoice-automation",
+  "name": "Approved invoice automation",
+  "event_patterns": ["document.analyzed"],
+  "conditions": [
+    {"path": "payload.client_id", "operator": "eq", "value": "acme"},
+    {"path": "payload.document_type", "operator": "eq", "value": "invoice"}
+  ],
+  "payload_allowlist": [
+    "client_id",
+    "document_id",
+    "document_type",
+    "fields.invoice_number",
+    "fields.total"
+  ],
+  "execution_mode": "sequential",
+  "stop_on_failure": true,
+  "created_by": "integration-developer",
+  "steps": [
+    {
+      "step_id": "erp-payable",
+      "name": "Create ERP payable",
+      "kind": "oauth2_api",
+      "secret_env": "ERP_ACTION_URL",
+      "token_url": "https://auth.example.com/oauth/token",
+      "client_id_env": "ERP_CLIENT_ID",
+      "client_secret_env": "ERP_CLIENT_SECRET",
+      "scope": "payables.write",
+      "payload": {
+        "invoice": "{{ payload.fields.invoice_number }}",
+        "amount": "{{ payload.fields.total }}",
+        "source_document": "{{ payload.document_id }}"
+      },
+      "timeout_seconds": 30,
+      "max_attempts": 5,
+      "retry_backoff_seconds": 5,
+      "approval_required": true
+    },
+    {
+      "step_id": "finance-email",
+      "name": "Email finance operations",
+      "kind": "email",
+      "destination": "finance@example.com",
+      "subject": "Invoice {{ payload.fields.invoice_number }} registered",
+      "body": "ERP payable created for {{ payload.document_id }} with amount {{ payload.fields.total }}.",
+      "timeout_seconds": 30,
+      "max_attempts": 3,
+      "retry_backoff_seconds": 5
+    }
+  ]
+}

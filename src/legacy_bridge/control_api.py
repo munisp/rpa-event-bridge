@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from .access import AccessManager, Principal
 from .config import BrowserStep
 from .control_models import (
-    DocumentIntelligenceJob, DocumentMappingProfile, DocumentSchema,
+    ActionRule, DocumentIntelligenceJob, DocumentMappingProfile, DocumentSchema,
     FieldMapping, NotificationRule, ReconciliationFinding, ReconciliationRun,
 )
 from .mapping import mapping_preview
@@ -112,6 +112,42 @@ class DocumentRejection(BaseModel):
     actor: str = Field(default="", max_length=200)
 
 
+class TrainingSampleBody(BaseModel):
+    content_base64: str = Field(min_length=1)
+    filename: str = Field(min_length=1, max_length=500)
+    client_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", max_length=100)
+    document_type: str = Field(pattern=r"^[a-z][a-z0-9_-]*$", max_length=100)
+    schema_id: str
+    schema_version: int | None = Field(default=None, ge=1)
+    profile_id: str
+    profile_version: int | None = Field(default=None, ge=1)
+    split: Literal["training", "evaluation"] = "training"
+
+
+class TrainingAnnotation(BaseModel):
+    expected_fields: dict[str, Any]
+    accepted_aliases: dict[str, list[str]] = Field(default_factory=dict)
+    rejected_aliases: dict[str, list[str]] = Field(default_factory=dict)
+    absent_fields: list[str] = Field(default_factory=list)
+    actor: str = Field(default="", max_length=200)
+
+
+class TrainingEvaluationBody(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    schema_id: str
+    schema_version: int = Field(ge=1)
+    profile_id: str
+    profile_version: int = Field(ge=1)
+    sample_ids: list[str] = Field(min_length=1, max_length=500)
+    baseline_evaluation_id: str = ""
+    actor: str = Field(default="", max_length=200)
+
+
+class ActionEventPreview(BaseModel):
+    event_type: str = Field(min_length=1, max_length=200)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
 class SelectorBody(BaseModel):
     workflow_id: str
     step_index: int = Field(ge=0)
@@ -159,6 +195,7 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
             "open_findings": sum(item.status == "open" for item in findings),
             "pending_documents": sum(item.status in {"pending", "corrected"} for item in reviews),
             "notifications": runtime.config.notifications.enabled,
+            "actions": runtime.config.actions.enabled,
             "oidc": runtime.config.access.oidc.enabled,
             "promotion": runtime.config.promotion.enabled,
         }
@@ -217,6 +254,62 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
     @router.post("/notifications/dispatch", dependencies=[operator])
     async def dispatch_notifications():
         return await control.dispatch_notifications()
+
+    @router.get("/actions/rules", dependencies=[viewer])
+    async def action_rules():
+        return {"items": [item.model_dump(mode="json") for item in await control.list_action_rules()]}
+
+    @router.post("/actions/rules", dependencies=[developer])
+    async def save_action_rule(rule: ActionRule, principal: Principal = developer):
+        values = rule.model_dump(exclude={"created_by", "approved_by", "status"})
+        item = await call(control.save_action_rule(access.actor(principal, rule.created_by), **values))
+        return item.model_dump(mode="json")
+
+    @router.post("/actions/rules/{rule_id}/activate", dependencies=[approver])
+    async def activate_action_rule(rule_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
+        item = await call(control.activate_action_rule(rule_id, access.actor(principal, body.actor), body.version))
+        return item.model_dump(mode="json")
+
+    @router.get("/actions/runs", dependencies=[viewer])
+    async def action_runs(status: str | None = None):
+        items = await control.list_action_runs()
+        if status:
+            items = [item for item in items if item.status == status]
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
+    @router.get("/actions/runs/{run_id}", dependencies=[viewer])
+    async def action_run(run_id: str):
+        item = await control.get_action_run(run_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Unknown action run")
+        return item.model_dump(mode="json")
+
+    @router.post("/actions/preview", dependencies=[developer])
+    async def preview_actions(body: ActionEventPreview):
+        result = await control.preview_action_event(body.event_type, body.payload)
+        return {
+            "matched": result["matched"],
+            "rules": [{"rule": item["rule"].model_dump(mode="json"), "context": item["context"]} for item in result["rules"]],
+        }
+
+    @router.post("/actions/dispatch", dependencies=[operator])
+    async def dispatch_actions():
+        return {"items": await control.dispatch_actions()}
+
+    @router.post("/actions/runs/{run_id}/approve", dependencies=[approver])
+    async def approve_action_run(run_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
+        item = await call(control.approve_action_run(run_id, access.actor(principal, body.actor)))
+        return item.model_dump(mode="json")
+
+    @router.post("/actions/runs/{run_id}/replay", dependencies=[operator])
+    async def replay_action_run(run_id: str, body: DocumentPolicyActivation, principal: Principal = operator):
+        item = await call(control.replay_action_run(run_id, access.actor(principal, body.actor)))
+        return item.model_dump(mode="json")
+
+    @router.post("/actions/runs/{run_id}/cancel", dependencies=[operator])
+    async def cancel_action_run(run_id: str, body: DocumentPolicyActivation, principal: Principal = operator):
+        item = await call(control.cancel_action_run(run_id, access.actor(principal, body.actor)))
+        return item.model_dump(mode="json")
 
     @router.get("/events", dependencies=[viewer])
     async def live_events(after: int = 0, limit: int = 200):
@@ -399,6 +492,58 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
     @router.post("/documents/profiles/{profile_id}/activate", dependencies=[approver])
     async def activate_document_profile(profile_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
         item = await call(control.activate_document_profile(profile_id, access.actor(principal, body.actor), body.version))
+        return item.model_dump(mode="json")
+
+    @router.get("/documents/training/samples", dependencies=[viewer])
+    async def training_samples():
+        return {"items": [item.model_dump(mode="json") for item in await control.list_training_samples()]}
+
+    @router.post("/documents/training/samples", dependencies=[operator])
+    async def create_training_sample(body: TrainingSampleBody, principal: Principal = operator):
+        encoded_limit = 4 * ((runtime.config.documents.max_file_bytes + 2) // 3) + 4
+        if len(body.content_base64) > encoded_limit:
+            raise HTTPException(status_code=413, detail="Encoded training document exceeds the configured size limit")
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Training content is not valid base64") from exc
+        item = await call(control.create_training_sample(
+            access.actor(principal), content=content, **body.model_dump(exclude={"content_base64"}),
+        ))
+        return item.model_dump(mode="json")
+
+    @router.get("/documents/training/samples/{sample_id}/content", dependencies=[viewer])
+    async def training_sample_content(sample_id: str):
+        item = await control.get_training_sample(sample_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Unknown training sample")
+        return FileResponse(
+            control.document_repository.path(item.document_ref), media_type=item.media_type or "application/octet-stream",
+            filename=item.filename, content_disposition_type="inline",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.post("/documents/training/samples/{sample_id}/annotate", dependencies=[operator])
+    async def annotate_training_sample(sample_id: str, body: TrainingAnnotation, principal: Principal = operator):
+        item = await call(control.annotate_training_sample(
+            sample_id, access.actor(principal, body.actor), **body.model_dump(exclude={"actor"}),
+        ))
+        return item.model_dump(mode="json")
+
+    @router.post("/documents/training/samples/{sample_id}/revision", dependencies=[operator])
+    async def build_training_revision(sample_id: str, body: DocumentPolicyActivation, principal: Principal = operator):
+        result = await call(control.build_training_revision(sample_id, access.actor(principal, body.actor)))
+        return {"profile": result["profile"].model_dump(mode="json"), "schema": result["schema"].model_dump(mode="json")}
+
+    @router.get("/documents/training/evaluations", dependencies=[viewer])
+    async def training_evaluations():
+        return {"items": [item.model_dump(mode="json") for item in await control.list_document_evaluations()]}
+
+    @router.post("/documents/training/evaluations", dependencies=[operator])
+    async def evaluate_training_policy(body: TrainingEvaluationBody, principal: Principal = operator):
+        item = await call(control.evaluate_training_policy(
+            access.actor(principal, body.actor), **body.model_dump(exclude={"actor"}),
+        ))
         return item.model_dump(mode="json")
 
     @router.get("/documents/{review_id}/content", dependencies=[viewer])

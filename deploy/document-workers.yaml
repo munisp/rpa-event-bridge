@@ -21,7 +21,7 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: documents
-          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.1.0-documents
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.2.0-documents
           args: ["run", "--config", "/config/production.yaml", "--workload", "documents"]
           ports: [{name: health, containerPort: 8080}]
           envFrom: [{secretRef: {name: legacy-bridge-secrets}}]

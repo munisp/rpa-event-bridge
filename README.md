@@ -37,6 +37,8 @@ Open-source, bidirectional synchronization between a custom web application and 
 - Authoritative event lifecycle history and exact filtered event/transition counts.
 - Bounded-rate bulk dead-letter replay and complete synchronous/asynchronous workflow SDKs.
 - Installable Bridge Control PWA for guided setup, platform/circuit operations, workflow governance, and recovery.
+- Document Training Studio for representative samples, reviewer-confirmed values and absent fields, alias decisions, immutable profile drafts, held-out evaluation, and regression comparison.
+- Durable Event Action Engine for governed email, HTTPS webhook, OAuth2 API, Slack, Teams, route, and robot chains with approvals, bounded retries, evidence, dead letters, and replay.
 - Optional Temporal durable, human-approval-gated rollout orchestration outside the event hot path.
 
 ## v3 control plane
@@ -57,6 +59,8 @@ The installable PWA and synchronous/asynchronous SDKs now cover the complete ope
 12. Typed configuration validation, immutable SHA-256 artifacts, separation of duties, activation controls, and optional Git commits.
 13. Canonical document schemas, governed client terminology, evidence-level validation/review, correction-created profile drafts, and approval-gated publication.
 14. Shared durable jobs for OpenRPA, UiPath Orchestrator, Automation Anywhere Control Room, desktop/virtual applications, mainframes, and packaged applications.
+15. Governed document training with explicit reviewer decisions, held-out metrics, regression baselines, and separate production activation; this is extraction-policy learning, not automatic model-weight training.
+16. Versioned business-action rules with safe payload allowlists, sequential/parallel chains, sensitive-step approval, optimistic PostgreSQL leases, per-client/destination concurrency, and durable attempt evidence.
 
 See [docs/OPERATIONS.md](docs/OPERATIONS.md) for security boundaries and operating procedures. `config/production.example.yaml`, `config/synthetic.yaml`, `examples/debezium-http-sink.json`, and `examples/robots/vendor_worker.py` provide deployable starting points.
 
@@ -67,6 +71,8 @@ SDK / custom app / OpenRPA ──► APISIX ──► FastAPI ──┐
                                                     ▼
 Custom outbox or UI observations ────────► NATS JetStream ──► route worker ──► Playwright UI writer
 Salesforce UI observations ──────────────► NATS JetStream ──► route worker ──► OpenRPA durable job
+Document references ─────────────────────► document workers ──► validated canonical result events
+NATS/control-plane observations ─────────► isolated action workers ──► email, APIs, routes, and robots
                                                     │                              │
                                                     ▼                              ▼
                        PostgreSQL state, workflows, circuits, ledger, audit, DLQ ◄── robot completion
@@ -201,7 +207,7 @@ legacy-bridge run --config config/production.yaml --workload api
 
 ## Python SDK
 
-The package exports synchronous and asynchronous clients. Both support platform and route discovery, circuit status/reset, event intake, lifecycle history, exact counts, single/bulk dead-letter replay, workflow recording/import/rollout/replay, OpenRPA jobs, and document intake/jobs/policies/review/content.
+The package exports synchronous and asynchronous clients. Both support platform and route discovery, circuit status/reset, event intake, lifecycle history, exact counts, single/bulk dead-letter replay, workflow recording/import/rollout/replay, OpenRPA jobs, document intake/jobs/policies/review/content, training samples/annotations/revisions/evaluations, and event-action rules/previews/runs/approval/dispatch/replay/cancellation.
 
 ```python
 from legacy_bridge import LegacyBridgeClient
@@ -218,7 +224,7 @@ with LegacyBridgeClient("https://gateway.example.com", "replace-with-api-key") a
     print(client.event_status(result["event_id"]))
 ```
 
-Use `AsyncLegacyBridgeClient` with `async with` and `await` in asynchronous applications. HTTP failures raise `BridgeAPIError` with `status_code` and server `detail`. See `examples/sdk_publish.py` and `examples/sdk_documents.py` for runnable examples.
+Use `AsyncLegacyBridgeClient` with `async with` and `await` in asynchronous applications. HTTP failures raise `BridgeAPIError` with `status_code` and server `detail`. See `examples/sdk_publish.py`, `examples/sdk_documents.py`, `examples/sdk_training.py`, and `examples/sdk_actions.py` for runnable examples.
 
 ## OpenRPA and OpenIAP integration
 
@@ -243,7 +249,7 @@ The integration uses documented HTTP contracts and does not depend on a particul
 
 ## Bridge Control PWA
 
-Open `/console/` through APISIX. In addition to guided setup, recording, rollout, and replay, v3 includes preflight, mapping design, workflow debugging, human recovery, live operations, notifications, connector/templates, capture setup, reconciliation, managed sessions, configuration promotion, and robot-adapter workspaces. Document intelligence adds asynchronous intake, durable-job monitoring, affected-field evidence review, secure content retrieval, canonical schemas, client profiles, and activation controls.
+Open `/console/` through APISIX. In addition to guided setup, recording, rollout, and replay, v3 includes preflight, mapping design, workflow debugging, human recovery, live operations, notifications, connector/templates, capture setup, reconciliation, managed sessions, configuration promotion, and robot-adapter workspaces. Document intelligence adds asynchronous intake, durable-job monitoring, affected-field evidence review, secure content retrieval, canonical schemas, client profiles, Training Studio, held-out evaluation, and activation controls. **Event actions** adds a visual governed chain editor, dry-run trigger preview, allowlisted context inspection, step/attempt evidence, sensitive-step approval, and operator recovery.
 
 Use **Continue with OIDC / OAuth2** when OIDC is configured, or API-key compatibility otherwise. OIDC uses Authorization Code + PKCE, a signed Strict/HttpOnly session cookie, and a CSRF token returned by `/api/v1/auth/me`; no token or API key is placed in an SSE query string. Role enforcement remains server-side. Static console assets are public; all API calls remain authenticated. API keys are held in memory and never persisted to browser storage. The compiled PWA and maskable icons are included in the Python package; see `pwa/README.md` to rebuild it.
 
@@ -582,6 +588,21 @@ client.approve_document(review["review_id"], actor="document-approver")
 
 Approved alias suggestions create a **draft client profile**, never an automatic production change. The console's Document intelligence workspace includes intake, durable jobs, evidence-backed review, secure original/preview retrieval, schema/profile drafts, and separate activation. `document_content(review_id, preview=True)` returns bytes through the authenticated no-store content API.
 
+### Document Training Studio
+
+Use **Document intelligence → Training Studio** to teach extraction policy through governed evidence:
+
+1. Define canonical fields, types, required constraints, and validation rules in the visual schema editor.
+2. Upload representative client PDF/DOCX/DOC samples and pin the exact schema/profile versions. Samples are processed through the existing pipeline but never publish business events.
+3. Inspect extraction evidence, confirm expected canonical values, accept or reject source-label aliases, and explicitly mark fields absent when the document legitimately has no value. A field cannot have both an expected value and an absent decision.
+4. Build an immutable draft mapping-profile revision from a reviewed training sample. Accepted aliases and a bounded approved example are added; rejected labels remain excluded. Nothing activates automatically.
+5. Annotate a disjoint **evaluation** split and reprocess those held-out documents under the candidate policy. Scores include per-field accuracy, exact-document matching, required-field completion, validation-pass rate, and human-review rate. Absent-field decisions participate in scoring.
+6. Compare against a baseline only when it uses the same schema and held-out sample set. Have a different approver activate the candidate profile after review.
+
+Evaluation samples, schema, and profile must share the same client and document type. The service stores originals by content hash, returns them through authenticated `no-store` responses, and records exact policy/sample lineage. Training is controlled extraction-policy improvement; it does not fine-tune model weights or allow production mappings to learn silently.
+
+The sync/async SDK exposes `create_training_sample`, `list_training_samples`, `training_content`, `annotate_training_sample`, `build_training_revision`, `evaluate_training_policy`, and `list_document_evaluations`. See `examples/sdk_training.py`.
+
 Result events include canonical fields, field evidence, exact policy versions, validation findings, references, and optional text preview. `include_text_preview` defaults to `false`. Document bytes, sensitive values, and full source text are not put in telemetry or ordinary logs.
 
 ### Deployment and resource bounds
@@ -601,7 +622,58 @@ The production example uses a 45 MiB raw-file limit and a 64 MiB API/APISIX requ
 
 `worker_concurrency` bounds jobs per process; `native_concurrency`, `ocr_concurrency`, `vlm_concurrency`, and `conversion_concurrency` isolate resource pools. `per_client_concurrency` prevents one tenant from monopolizing a worker, and `job_timeout_seconds` bounds the complete job. `word_conversion_timeout_seconds` separately bounds LibreOffice. Limits are per process, so multiply by replicas when sizing CPU, RAM, GPU, and downstream VLM capacity. Multiple consumers share one durable JetStream consumer name per trigger.
 
-Before broad rollout, keep a per-client evaluation set with expected canonical values and reviewed evidence. Measure exact/normalized field accuracy, page-level OCR recall, validation false-accept rate, review rate, latency, and cost by method. Activate a new policy for a small client cohort first, compare results, and retain the prior active version for controlled rollback.
+Before broad rollout, use Training Studio's held-out set to compare field accuracy, exact-document matches, required completion, validation passes, human-review rate, and regressions. Also measure page-level OCR recall, latency, and cost by method. Activate a new policy for a small client cohort first and retain the prior active version for controlled rollback.
+
+## Event Action Engine
+
+Event actions run **business automation** after matching bridge events. They are separate from deduplicated operational notifications: an action can create an ERP payable, call a client API, execute an existing target adapter, or run an approval-gated email/webhook chain.
+
+### Rules, matching, and payload safety
+
+A versioned rule contains event patterns, optional conditions, a dotted-path payload allowlist, and one or more steps. Conditions support `eq`, `ne`, `in`, `contains`, `exists`, `gt`, `gte`, `lt`, `lte`, and wildcard `matches`. Only the latest active version of each rule enqueues work. Saving creates an immutable draft; activation requires a different approver and retires the previously active version.
+
+Step kinds are `email`, `webhook`, `oauth2_api`, `slack`, `teams`, `route`, and `robot`. Templates use bounded dotted lookups such as `{{ payload.fields.invoice_number }}` rather than executable expressions. The durable run retains event metadata and only allowlisted payload paths. Raw content and common credential keys are excluded, including nested secret/token/password fields.
+
+For document automation that needs canonical extracted fields, trigger on the configured result event—normally `document.analyzed`. The operational `document.approved` live event deliberately contains review metadata, not the mapped business payload. Route and robot steps call the registered target adapter directly and set `_bridge_action_depth: 1`; they do not recursively publish another bridge event.
+
+### Chains, retries, approvals, and recovery
+
+- `sequential` chains execute in order. With `stop_on_failure: true`, a transient retry leaves later steps pending; only permanent failure/dead letter skips them. With it disabled, independent later work can continue.
+- `parallel` chains run due steps together, bounded by worker, client, and destination semaphores.
+- Timeouts, network errors, HTTP 408/425/429, and 5xx responses are retryable with bounded exponential backoff. Other 4xx responses and configuration/validation errors are permanent.
+- Sensitive steps wait in `awaiting_approval`; the rule creator cannot approve their own sensitive execution.
+- Every attempt records timestamps, outcome, stable step idempotency key, optional HTTP status, and bounded redacted response evidence.
+- Operators can cancel unfinished runs and replay only failed, dead-lettered, or cancelled runs. Replay deliberately creates a new run and idempotency scope.
+
+Delivery is **at least once, not exactly once**. HTTP receivers must deduplicate the `Idempotency-Key` header and email/other destinations need an appropriate business deduplication strategy. The original event/rule version determines the run key; each step appends its stable step ID. A crash after an external side effect but before recording success can repeat that side effect.
+
+### Deployment and outbound security
+
+Enable the engine and run a separate worker pool:
+
+```yaml
+actions:
+  enabled: true
+  dispatch_interval_seconds: 1
+  lease_seconds: 120
+  dispatch_batch_size: 100
+  worker_concurrency: 4
+  per_client_concurrency: 2
+  per_destination_concurrency: 2
+  max_step_attempts: 10
+  max_backoff_seconds: 300
+  allowed_hosts: [erp.example.com, auth.example.com, hooks.slack.com]
+```
+
+```bash
+legacy-bridge run --config config/production.yaml --workload actions
+```
+
+Use `deploy/action-workers.yaml` for an isolated two-replica pool. Background dispatch does not run in `listeners`, `documents`, or `api` workloads; the authenticated manual-dispatch endpoint remains available for controlled operations. PostgreSQL revision-checked leases prevent concurrent dispatchers from owning one run, and expired leases recover abandoned work.
+
+All HTTP destinations and OAuth2 token endpoints require HTTPS, exact `actions.allowed_hosts` hostname membership, no URL-embedded credentials, and no redirects. Use `secret_env` for secret destination URLs, `env:NAME` for secret header values, and client ID/secret environment references for OAuth2. Tokens and secret destinations are resolved only at execution and are not persisted in run evidence. Email uses the configured SMTP/STARTTLS account. Keep all values in the action workers' secrets manager and grant only required network egress.
+
+Start from `examples/action_rule.json` and `examples/sdk_actions.py`. The sync/async SDK supports rule save/list/activation, dry-run preview, run list/get, manual dispatch, approval, replay, and cancellation. The PWA's **Event actions** workspace provides the same operating flow with a visual chain editor and attempt timeline.
 
 ## Legacy authentication
 

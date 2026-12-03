@@ -11,6 +11,7 @@ These manifests separate the revenue-critical listener pool from public API traf
 - A Prometheus-compatible monitoring system, durable trace/log backends, and an alert destination staffed for critical authentication/listener alerts.
 - One encrypted ReadWriteMany `legacy-bridge-documents` volume (or an adapted object-store implementation), mounted at `/app/artifacts/documents` by both API and document-worker pods. All replicas must address the same repository so any API pod can retrieve an original or preview after another pod accepted it. Include document originals, generated previews/results, and repository references in backup, restore, retention, and failover drills. Prefetch and test document-model artifacts.
 - Optional: an HA Temporal Server reachable by the API and `temporal-worker` deployments when durable governed rollouts are enabled. Temporal is not required for event delivery, workflow approval, or direct canary/activation.
+- Optional when `actions.enabled: true`: a separate action-worker Deployment with controlled egress to exact HTTPS hosts and all referenced SMTP/OAuth2/destination secrets. External receivers must implement idempotency-key deduplication; action delivery is at least once.
 
 ## Availability objectives
 
@@ -35,6 +36,7 @@ Start from `config/production.example.yaml`. Ensure that:
 - The application key in `BRIDGE_API_KEY` exactly matches the gateway consumer key used by SDKs and robots.
 - The API and document workers use the same `documents.repository_dir` on the shared volume. Confirm volume encryption, access modes, capacity, backup, and restore before enabling intake.
 - Request limits are aligned across the public ingress/load balancer, APISIX `client_max_body_size`, and FastAPI `api.max_request_bytes`. Base64 adds roughly one third plus JSON overhead: the example permits 45 MiB originals (`documents.max_file_bytes: 47185920`) inside 64 MiB requests. Lower every layer consistently if the deployment uses a smaller document limit.
+- If business actions are enabled, `actions.allowed_hosts` contains only exact required HTTPS hostnames, including OAuth2 token hosts. Provision referenced secrets only to action workers, configure network-policy egress, and size `worker_concurrency`, per-client/per-destination limits, attempt budgets, and leases against downstream capacity.
 
 Create the application configuration and secret using the organization's secret-management workflow. A minimal direct Kubernetes example is:
 
@@ -87,10 +89,11 @@ The example gateway consumers intentionally share the local placeholder so appli
 
 6. Apply `listeners.yaml` and wait for both replicas to become ready.
 7. Apply `document-workers.yaml` after models and shared document storage are ready.
-8. Enable synthetic transactions and alerts, then test pod deletion, node loss, NATS failover, PostgreSQL failover, gateway rollout, collector loss, robot-lease recovery, and legacy-session expiry.
-9. Test each platform's open/half-open/closed circuit transitions under load, verify that open-circuit deferrals do not exhaust delivery attempts, and check exact ledger counts against a known event batch.
-10. Exercise workflow draft → replay validation → approval → canary → activation and rollback using non-revenue records before allowing a new UI version near production traffic.
-11. If `temporal.enabled: true`, provision Temporal first, apply `deploy/temporal-worker.yaml`, verify its readiness, and run one rollout through approval, the durable canary timer, and activation. Keep Temporal disabled and omit this Deployment when direct governed transitions are sufficient.
+8. If actions are enabled, apply `action-workers.yaml`; otherwise keep it absent. Background action dispatch runs only in this workload (or the local `all` workload), not in listener/document/API pods.
+9. Enable synthetic transactions and alerts, then test pod deletion, node loss, NATS failover, PostgreSQL failover, gateway rollout, collector loss, robot/action-lease recovery, and legacy-session expiry.
+10. Test each platform's open/half-open/closed circuit transitions under load, verify that open-circuit deferrals do not exhaust delivery attempts, and check exact ledger counts against a known event batch.
+11. Exercise workflow draft → replay validation → approval → canary → activation and rollback using non-revenue records before allowing a new UI version near production traffic.
+12. If `temporal.enabled: true`, provision Temporal first, apply `deploy/temporal-worker.yaml`, verify its readiness, and run one rollout through approval, the durable canary timer, and activation. Keep Temporal disabled and omit this Deployment when direct governed transitions are sufficient.
 
 All supplied workload Deployments use rolling updates with `maxUnavailable: 0` and PodDisruptionBudgets. A PDB does not make a single-node or single-database deployment highly available.
 
@@ -99,6 +102,10 @@ All supplied workload Deployments use rolling updates with `maxUnavailable: 0` a
 The API image serves the compiled PWA at `/console/`; APISIX exposes those static assets without authentication while every `/api/v1` operation still requires `key-auth`. Through the HTTPS gateway hostname, verify standalone installation, reload/offline shell behavior, guided setup validation and YAML download, workflow governance, exact event lookup, and bounded recovery. Confirm that HTML navigations and API responses are not served from stale caches and that the browser contains no persisted API key. Setup export creates a reviewed configuration artifact; it does not mutate a running deployment.
 
 For document intelligence, submit real PDF, DOCX, and DOC samples through the workspace and SDK. Verify durable job transitions, active-only schema/profile resolution, page-selective OCR where applicable, field evidence, deterministic validation, and secure original/preview retrieval from every API replica. Hold a low-confidence or invalid result, correct only the affected fields, and prove that no result is published before approval. Confirm that alias suggestions create a new draft client profile, require a separate approver, and do not alter the active version. Exercise the RPA capture → asynchronous document job → review/validation → commit path with a non-production record, including rejection and retry through a new reference-only event.
+
+For Training Studio, upload representative training and disjoint evaluation samples, confirm expected values and absent fields, accept/reject aliases, and build a draft profile. Verify that training/evaluation publishes no business events, held-out scoring reprocesses originals under the candidate, incompatible clients/document types/baselines are rejected, all five summary metrics render, and a separate approver controls activation. Test secure sample-content retrieval through every API replica.
+
+For Event actions, dry-run matching and payload allowlists before activation. Exercise email, webhook/OAuth2, route, and robot steps as applicable; sequential retry/permanent failure, parallel execution, approval separation, concurrency bounds, dead letters, cancellation, and replay. Kill one action worker after a test receiver commits but before acknowledgement and verify lease recovery plus receiver-side `Idempotency-Key` deduplication. Confirm listener/document/API pods do not run background action dispatch.
 
 ## Gateway exposure
 
@@ -129,7 +136,7 @@ The supplied collector's `debug` trace/log exporter is for local diagnosis, not 
 
 ## Revenue-critical operating rules
 
-1. Never colocate OCR, VLM, or Docling processes with listener pods.
+1. Never colocate OCR, VLM, Docling, or business-action delivery processes with listener pods.
 2. Never perform a listener deployment with `maxUnavailable > 0`.
 3. Alert on listener health, authentication, dead letters, queue age, API/gateway failures, and end-to-end synthetic transaction failure.
 4. Keep event payloads small. Store original PDF/DOCX/DOC content and generated previews/results on the shared encrypted repository and pass document references, never document bytes, through events.
@@ -137,7 +144,7 @@ The supplied collector's `debug` trace/log exporter is for local diagnosis, not 
 6. Run one active synthetic transaction through each direction continuously. It must verify source observation, durable publication, target UI commit, and reverse visibility; a `/live` check alone is insufficient.
 7. Drain document workers for long-running jobs; do not block listener rollout on a model backlog.
 8. For OpenRPA targets, monitor queued job age, attempts, expired leases, and permanent failures. A robot must verify the UI and return a target record ID before reporting success.
-9. Restore drills must prove that event claims, snapshots, mappings, robot jobs, document jobs/reviews/policies, repository originals/previews/results, and NATS retained events remain consistent.
+9. Restore drills must prove that event claims, snapshots, mappings, robot jobs, document jobs/reviews/policies, training samples/evaluations, action rules/runs/leases, repository originals/previews/results, and NATS retained events remain consistent.
 10. Replace placeholder images, keys, selectors, and URLs, then execute real Salesforce, custom-app, OpenRPA, and model-inference acceptance tests in staging.
 11. Alert on open circuits and use bounded-rate dead-letter replay during recovery. Query PostgreSQL ledger counts for exact accounting; never use Prometheus as the system of record.
 12. Include workflows, platform circuits, and the event ledger in backup/restore and retention drills. Do not purge ledger history needed for compliance or revenue reconciliation.

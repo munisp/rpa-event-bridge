@@ -24,7 +24,7 @@ spec:
             matchLabels: {app: legacy-bridge, workload: temporal-worker}
       containers:
         - name: worker
-          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.1.0
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.2.0
           args: ["temporal-worker", "--config", "/config/production.yaml"]
           envFrom: [{secretRef: {name: legacy-bridge-secrets}}]
           volumeMounts:

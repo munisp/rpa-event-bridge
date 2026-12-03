@@ -1,0 +1,14 @@
+{
+  "expected_fields": {
+    "invoice_number": "INV-1001",
+    "customer_name": "Acme Capital Ltd",
+    "total": 1250.5
+  },
+  "accepted_aliases": {
+    "total": ["Amount payable"]
+  },
+  "rejected_aliases": {
+    "invoice_number": ["Customer reference"]
+  },
+  "absent_fields": []
+}

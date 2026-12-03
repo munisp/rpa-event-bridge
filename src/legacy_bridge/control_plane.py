@@ -18,6 +18,7 @@ from .control_models import (
     IntegrationTemplate, LiveEvent, NotificationDelivery, NotificationRule,
     ReconciliationFinding, ReconciliationRun, SelectorSuggestion,
 )
+from .actions import EventActionMixin
 from .control_store import ControlStore
 from .document_control import DocumentControlMixin
 from .documents.intelligence import validate_canonical_values
@@ -28,12 +29,13 @@ from .notifications import NotificationDispatcher
 from .preflight import PreflightService
 from .promotion import PromotionService
 from .sessions import BrowserSessionManager, SecretResolver
+from .training import DocumentTrainingMixin
 
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
-class ControlPlaneService(DocumentControlMixin):
+class ControlPlaneService(DocumentControlMixin, DocumentTrainingMixin, EventActionMixin):
     """Durable operator services; never stores legacy credentials or browser cookies."""
 
     def __init__(self, runtime, store: ControlStore):
@@ -53,8 +55,14 @@ class ControlPlaneService(DocumentControlMixin):
     async def close(self) -> None:
         await self.store.close()
 
-    async def put(self, kind: str, record_id: str, model: BaseModel, *, insert_only: bool = False) -> None:
-        await self.store.put(kind, record_id, model.model_dump(mode="json"), insert_only=insert_only)
+    async def put(
+        self, kind: str, record_id: str, model: BaseModel, *, insert_only: bool = False,
+        expected_revision: int | None = None,
+    ) -> None:
+        await self.store.put(
+            kind, record_id, model.model_dump(mode="json"), insert_only=insert_only,
+            expected_revision=expected_revision,
+        )
 
     async def get(self, kind: str, record_id: str, model: type[T]) -> T | None:
         value = await self.store.get(kind, record_id)
@@ -77,6 +85,7 @@ class ControlPlaneService(DocumentControlMixin):
         try:
             event = await self.store.append_event(event)
             await self._queue_notifications(event)
+            await self.enqueue_actions(self._live_context(event))
             return event
         except Exception:
             # Operational streaming and notifications must never alter event delivery authority.

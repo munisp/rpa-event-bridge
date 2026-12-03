@@ -46,9 +46,20 @@ The design does **not** claim exactly-once UI transactions, absolute 100% uptime
 - Versioned canonical schemas and client profiles with immutable drafts, active-only execution, and creator/approver separation.
 - Per-field values, confidence, source labels, page/bounding-box evidence, deterministic normalization, and cross-field validation.
 - Correction-created alias drafts that never activate automatically.
+- Training Studio samples with expected values, accepted/rejected aliases, explicit absent-field decisions, secure original retrieval, and immutable draft revisions.
+- Held-out evaluation with per-field accuracy, exact-document matches, required completion, validation-pass rate, human-review rate, and compatible regression baselines.
 - Separate native, OCR, VLM, and LibreOffice resource pools, per-client limits, and full-job deadlines.
 - Isolated document workers so model/OCR/conversion work cannot stall mission-critical listeners.
 - Content-addressed storage, host allowlisting, HTTPS defaults, local-path confinement, signature checks, and input/container limits.
+
+### Event actions
+
+- Immutable, separately approved event-pattern rules with conditions and recursive payload allowlisting.
+- Email, HTTPS webhook, OAuth2 client-credentials API, Slack, Teams, existing route target, and robot target steps.
+- Sequential or parallel chains, stop-on-failure policy, sensitive-step approval, bounded retry/backoff, and timeout/status classification.
+- Durable run/step/attempt evidence, stable idempotency keys, optimistic PostgreSQL leases, stale-lease recovery, cancellation, dead letters, and deliberate replay.
+- Per-worker, per-client, and per-destination concurrency plus an isolated `actions` workload outside listener and document hot paths.
+- Exact HTTPS host allowlists, execution-time secret references, disabled redirects, recursive credential filtering, and loop prevention.
 
 ### Operations and integration surfaces
 
@@ -145,24 +156,43 @@ The console's **Control plane** navigation exposes each operating stage separate
 - **Reconciliation:** run a bounded comparison for one route. `source_wins` publishes a correction toward the target; `target_wins` uses the matching reverse route and its event type/target; `merge` publishes explicitly supplied merged fields; `ignore` records a decision without publication.
 - **Sessions & secrets:** register a platform/worker-pool binding, credential reference, storage-state reference, and optional sticky worker. Mark healthy only after attended recovery and connectivity verification. Quarantine or revoke compromised state immediately.
 - **Promotion:** submit typed configuration without embedded secrets. The service computes a SHA-256 digest and atomic owner-only artifact. A different approver must approve the creator's change; production activation additionally requires `promotion.allow_production: true`. Optional Git commits use the configured repository/branch. Activation does not restart workloads.
-- **Document intelligence:** submit PDF/DOCX/DOC files, inspect durable jobs, correct only affected fields with evidence, retrieve secure originals/previews, and approve or reject publication. Create immutable canonical-schema and client-profile drafts; a different approver activates them. Alias suggestions create drafts rather than changing production mappings. Low-confidence or invalid results are held, and approved result event IDs are deterministic per review.
+- **Document intelligence:** submit PDF/DOCX/DOC files, inspect durable jobs, correct only affected fields with evidence, retrieve secure originals/previews, and approve or reject publication. Create immutable canonical-schema and client-profile drafts; a different approver activates them. Alias suggestions create drafts rather than changing production mappings. Low-confidence or invalid results are held, and approved result event IDs are deterministic per review. **Training Studio** adds visual canonical-field editing, representative sample upload, expected/absent annotation, alias decisions, draft generation, held-out scoring, and regression comparison.
+- **Event actions:** design and separately approve business-action rules, dry-run event matching, inspect allowlisted execution context, and monitor every step/attempt. Approve sensitive steps, cancel unfinished work, and replay terminal failures with a new idempotency scope. This workspace is for durable business actions; the Notifications workspace remains for deduplicated operational alerts.
 - **Robot adapters:** inspect registered robot targets and use the isolated vendor worker. UiPath and Automation Anywhere jobs complete only after verified `target_record_id` output. OpenRPA recordings remain OpenRPA-native. Desktop, virtual-application, mainframe, and packaged-application workers share the same authenticated claim/complete contract.
 
 ### Document intelligence rollout
 
-1. Build a representative evaluation set for each client/document type, including native and scanned pages, mixed PDFs, Word tables, embedded images, inconsistent labels, and expected canonical values.
-2. Create a canonical schema from `examples/document_schema.json`, then create client aliases/date formats/approved examples from `examples/document_profile.json`. Unknown canonical fields in a profile are rejected.
-3. Evaluate a draft against expected values and evidence. Measure exact/normalized accuracy, OCR page recall, validation false accepts, review rate, latency, and resource cost. Do not activate solely because a model returns high confidence.
-4. Have a different approver activate the exact draft versions. Execution never selects drafts, even when they are newer than the active version.
-5. Submit through the console or `submit_document()` and retain the returned job ID. For RPA that needs extracted values, stop the capture workflow after intake and invoke commit from the validated `document.analyzed` route.
-6. Review only affected fields. Save corrections to rerun every deterministic rule, then approve. If a source label is reusable, suggest an alias and have a different approver activate the resulting profile draft after evaluation.
-7. Roll out by client cohort and retain prior active policy versions for controlled rollback. Activation retires the previous active revision of that policy ID, not historical audit records.
+1. Build representative training and disjoint held-out evaluation sets for each client/document type. Include native and scanned pages, mixed PDFs, Word tables, embedded images, inconsistent labels, expected canonical values, and legitimate absent fields.
+2. Create a canonical schema from `examples/document_schema.json`, then create client aliases/date formats/approved examples from `examples/document_profile.json`, or use Training Studio's visual canonical-field editor. Unknown canonical fields in a profile are rejected.
+3. Upload representative samples with exact schema/profile versions. Extraction runs through the production pipeline but does not publish business events. Review each field's value, source label, excerpt, page, method, and confidence.
+4. Confirm expected values and accept/reject alias suggestions. Mark a field absent only when its absence is correct; expected-value and absent decisions for the same field are mutually exclusive. Build a new immutable profile draft from the reviewed sample. This adds accepted aliases and a bounded example but never activates it.
+5. Evaluate the candidate against ready, annotated **evaluation-split** samples only. Every sample and both policies must share the same client/document type. The evaluator reprocesses each original under the candidate rather than reusing stale extracted values.
+6. Review per-field accuracy, exact-document matching, required-field completion, validation-pass rate, human-review rate, and regressions. A regression baseline must use the same schema and sample set. Do not activate solely because a model returns high confidence; also measure OCR recall, latency, and resource cost.
+7. Have a different approver activate the exact draft versions. Execution never selects drafts, even when they are newer than the active version.
+8. Submit production documents through the console or `submit_document()` and retain the returned job ID. For RPA that needs extracted values, stop the capture workflow after intake and invoke commit from the validated `document.analyzed` route.
+9. Review only affected fields. Save corrections to rerun every deterministic rule, then approve. If a source label is reusable, suggest an alias and have a different approver activate the resulting profile draft after held-out evaluation.
+10. Roll out by client cohort and retain prior active policy versions for controlled rollback. Activation retires the previous active revision of that policy ID, not historical audit records.
 
 The API and document workers must share one encrypted ReadWriteMany documents volume. Without it, one API replica can store a reference that another replica or worker cannot resolve. Back up and restore the repository together with PostgreSQL control records and JetStream; a control record without its referenced content is not a complete restore.
 
 Align raw document and encoded request limits. Base64 requires approximately `4 * ceil(bytes / 3)` plus JSON overhead. The example uses 45 MiB raw documents, a 64 MiB FastAPI/APISIX cap, and expects ingress to allow the same bounded request size. Reference-only intake avoids encoded content entirely.
 
 `worker_concurrency` controls jobs per process; separate native/OCR/VLM/conversion semaphores prevent one engine class from exhausting every slot. `per_client_concurrency` is also per process. Size total capacity by multiplying configured limits by replica count, then load-test model and LibreOffice memory high-water marks. `job_timeout_seconds` includes the full operation, while `word_conversion_timeout_seconds` bounds the isolated conversion subprocess.
+
+### Event action rollout and recovery
+
+1. Set `actions.enabled: true`, configure bounded dispatcher/concurrency/retry settings, and list every exact HTTPS destination and OAuth token host in `actions.allowed_hosts`. Keep actions disabled until rules, egress, secrets, and destination deduplication have been tested.
+2. Provision SMTP/STARTTLS credentials, secret destination URLs, `env:NAME` header secrets, and OAuth2 client credentials in the action workers' secrets manager. Never persist them in rule JSON, event payloads, or URLs.
+3. Create a draft from `examples/action_rule.json` through the PWA or `save_action_rule()`. Use restrictive event patterns/conditions and the smallest dotted-path payload allowlist. Raw content and common credential keys are recursively excluded.
+4. Choose `sequential` for dependencies or `parallel` for independent side effects. With sequential `stop_on_failure`, transient retries preserve downstream pending steps; permanent failure skips them. Mark sensitive steps `approval_required` and retain creator/approver separation.
+5. Dry-run matching before activation. A different approver activates the exact rule version. For canonical document fields, match `document.analyzed`; operational `document.approved` events do not carry mapped fields.
+6. Run `legacy-bridge run --config ... --workload actions` as an isolated pool, or apply `deploy/action-workers.yaml`. Background dispatch is not started by listener/document/API workloads. Multiple action replicas use revision-checked PostgreSQL leases; expired leases are recoverable.
+7. Inspect run and step state, attempts, HTTP status, and redacted response evidence. Timeouts/network errors, 408/425/429, and 5xx retry with bounded exponential backoff. Other 4xx and validation/configuration failures dead-letter without blind retry.
+8. Correct the destination/configuration root cause before replay. Only failed, dead-lettered, or cancelled runs can replay. Cancellation skips unfinished steps; replay creates a new run and a new idempotency scope rather than rewriting history.
+
+Action delivery is at least once. The original rule version/event identity determines the run key and each step has a stable `Idempotency-Key`; a receiving API must persist and deduplicate it. A crash after the remote commit but before the attempt is saved can repeat the call. Deliberate replay uses a new key scope, so receivers must also apply business-level replay review. Do not claim exactly-once email, UI, or external-system effects.
+
+Route/robot steps invoke an existing registered adapter directly with `_bridge_action_depth: 1`, avoiding recursive publication. Observation/enqueueing is scheduled away from publisher latency, and dispatch occurs in the action pool. Event-action records belong in the same PostgreSQL backup/restore and retention procedures as other control-plane state.
 
 ### OIDC, RBAC, and CSRF
 
@@ -190,11 +220,11 @@ access:
 
 Set a high-entropy `BRIDGE_OIDC_SESSION_SECRET`. Login uses Authorization Code + PKCE, state, nonce, and single-use callback state. Bearer validation accepts only RS256, PS256, or ES256 and requires expiration, issued-at, subject, and issuer claims. The console session is signed HS256, HttpOnly, Strict SameSite, and Secure by default. Cookie-authenticated mutations require `X-CSRF-Token`; `/api/v1/auth/me` returns the token for the in-memory browser client. Logout clears the session cookie.
 
-RBAC is enforced by FastAPI, not hidden buttons. Viewers read operational data; operators recover events/tasks and manage notifications/sessions; developers change workflows/setup/catalog/promotion drafts; approvers approve and activate governed changes; admins bypass role restrictions. Keep API-key admin credentials out of ordinary browser sessions when using finer-grained OIDC roles.
+RBAC is enforced by FastAPI, not hidden buttons. Viewers read operational data; operators recover events/tasks, manage training samples/evaluations, dispatch/cancel/replay action runs, and manage notifications/sessions; developers change workflows/setup/catalog/promotion and action-rule drafts; approvers approve and activate governed changes and release sensitive action steps; admins bypass role restrictions. Keep API-key admin credentials out of ordinary browser sessions when using finer-grained OIDC roles.
 
 ### Notifications and secret providers
 
-Enable notification dispatch and configure exact outbound hosts:
+Enable notification dispatch and configure exact outbound hosts. Notifications are deduplicated operational alerts; use **Event actions** instead when the side effect is a business operation requiring chained steps, sensitive approval, stable per-step idempotency, or explicit replay.
 
 ```yaml
 notifications:
@@ -374,6 +404,17 @@ Bulk replay has a 1–500 item bound, a configurable rate up to 100 events/secon
 
 Original and preview content endpoints require viewer access and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Do not copy repository files into public static storage. Document text, extracted values, credentials, event IDs, and record IDs must stay out of telemetry/Prometheus labels and ordinary logs.
 
+### Event action recovery
+
+- `queued`: verify an `actions` worker is running and that its `available_at` time is due. Manual dispatch is an operator action, not a substitute for worker availability.
+- `running`: inspect lease owner/expiry and attempt evidence. A live lease blocks other dispatchers; an expired lease is recoverable after worker failure.
+- `awaiting_approval`: verify the rule creator and assign a different approver. Approval releases only the held steps and records the approver.
+- `retry_wait`: inspect the classified transient error, attempt budget, and next attempt. Later sequential steps remain pending; do not replay a run that is already making progress.
+- `dead_letter`/`failed`: correct permanent data, credentials, policy, or destination issues. Confirm receiver-side idempotency before replay, then use the operator replay action to create a new idempotency scope.
+- `cancelled`: retained as terminal history. Replay only when the business owner explicitly wants a fresh execution attempt.
+
+Do not put payload values, destination secrets, event IDs, or record IDs into telemetry labels. Response excerpts are bounded/redacted evidence, not a general-purpose payload archive.
+
 ## 8. Production acceptance checklist
 
 - Run real PostgreSQL, JetStream, APISIX, collector, and alert tests in staging.
@@ -381,6 +422,9 @@ Original and preview content endpoints require viewer access and return `Cache-C
 - Run production OpenRPA robots against durable jobs and verified completion.
 - Validate real PDF/DOCX/DOC model inference, page-selective OCR, LibreOffice isolation, policy governance, job deadlines, shared-volume failover, retention, and sensitive-data handling.
 - Run per-client document evaluation and verify that review-required results never publish, blocking corrections fail approval, and alias drafts require separate activation.
+- Verify Training Studio held-out metrics, absent-field decisions, compatible baselines, no training-event publication, and secure sample retrieval.
+- Test action-rule approval, dry-run allowlists, HTTPS/host rejection, OAuth2/SMTP secrets, sequential and parallel behavior, sensitive approval, timeout/permanent-failure classification, stable receiver idempotency, stale leases, cancellation, and replay.
+- Fail one action-worker pod during an external call and verify at-least-once recovery without duplicate ownership; prove the destination deduplicates the step idempotency key.
 - Verify API/worker repository restore together with PostgreSQL and JetStream; test encoded-intake limits through ingress, APISIX, and FastAPI.
 - Test Temporal worker failover, approval timeout, canary delay, and API restart behavior.
 - Test browser-state encryption, backup, restoration, and revocation.

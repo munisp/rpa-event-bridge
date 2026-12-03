@@ -340,6 +340,168 @@ class DocumentReview(BaseModel):
     updated_at: str = Field(default_factory=lambda: utc_now().isoformat())
 
 
+class DocumentTrainingSample(BaseModel):
+    sample_id: str
+    client_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", max_length=100)
+    document_type: str = Field(pattern=r"^[a-z][a-z0-9_-]*$", max_length=100)
+    schema_id: str
+    schema_version: int = Field(ge=1)
+    profile_id: str
+    profile_version: int = Field(ge=1)
+    document_id: str
+    document_ref: str = Field(pattern=r"^[a-f0-9]{64}$")
+    filename: str = Field(max_length=500)
+    media_type: str = Field(max_length=200)
+    split: Literal["training", "evaluation"] = "training"
+    status: Literal["queued", "processing", "ready", "failed"] = "queued"
+    extracted_fields: dict[str, Any] = Field(default_factory=dict)
+    field_evidence: dict[str, DocumentFieldValue] = Field(default_factory=dict)
+    alias_suggestions: dict[str, list[str]] = Field(default_factory=dict)
+    expected_fields: dict[str, Any] = Field(default_factory=dict)
+    accepted_aliases: dict[str, list[str]] = Field(default_factory=dict)
+    rejected_aliases: dict[str, list[str]] = Field(default_factory=dict)
+    absent_fields: list[str] = Field(default_factory=list)
+    excerpts: dict[str, str] = Field(default_factory=dict)
+    page_count: int = Field(default=0, ge=0)
+    engines: list[str] = Field(default_factory=list)
+    error: str = Field(default="", max_length=2000)
+    created_by: str = ""
+    created_at: str = Field(default_factory=lambda: utc_now().isoformat())
+    updated_at: str = Field(default_factory=lambda: utc_now().isoformat())
+
+
+class DocumentFieldEvaluation(BaseModel):
+    expected: int = Field(default=0, ge=0)
+    matched: int = Field(default=0, ge=0)
+    missing: int = Field(default=0, ge=0)
+    incorrect: int = Field(default=0, ge=0)
+    accuracy: float = Field(default=0, ge=0, le=1)
+
+
+class DocumentEvaluation(BaseModel):
+    evaluation_id: str
+    name: str = Field(min_length=1, max_length=200)
+    schema_id: str
+    schema_version: int = Field(ge=1)
+    profile_id: str
+    profile_version: int = Field(ge=1)
+    sample_ids: list[str] = Field(min_length=1, max_length=500)
+    baseline_evaluation_id: str = ""
+    status: Literal["completed", "failed"] = "completed"
+    sample_count: int = Field(default=0, ge=0)
+    exact_match_rate: float = Field(default=0, ge=0, le=1)
+    field_accuracy: float = Field(default=0, ge=0, le=1)
+    required_completion_rate: float = Field(default=0, ge=0, le=1)
+    validation_pass_rate: float = Field(default=0, ge=0, le=1)
+    human_review_rate: float = Field(default=0, ge=0, le=1)
+    fields: dict[str, DocumentFieldEvaluation] = Field(default_factory=dict)
+    regressions: list[str] = Field(default_factory=list)
+    created_by: str = ""
+    created_at: str = Field(default_factory=lambda: utc_now().isoformat())
+
+
+class ActionCondition(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+    operator: Literal["eq", "ne", "in", "contains", "exists", "gt", "gte", "lt", "lte", "matches"] = "eq"
+    value: Any = None
+
+
+class ActionStep(BaseModel):
+    step_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", max_length=100)
+    name: str = Field(min_length=1, max_length=200)
+    kind: Literal["email", "webhook", "oauth2_api", "slack", "teams", "route", "robot"]
+    destination: str = Field(default="", max_length=2000)
+    secret_env: str = Field(default="", max_length=200)
+    method: Literal["POST", "PUT", "PATCH"] = "POST"
+    headers: dict[str, str] = Field(default_factory=dict, max_length=30)
+    subject: str = Field(default="", max_length=500)
+    body: str = Field(default="", max_length=20000)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    target: str = Field(default="", max_length=64)
+    operation: str = Field(default="update", max_length=200)
+    token_url: str = Field(default="", max_length=2000)
+    client_id_env: str = Field(default="", max_length=200)
+    client_secret_env: str = Field(default="", max_length=200)
+    scope: str = Field(default="", max_length=1000)
+    timeout_seconds: float = Field(default=30, gt=0, le=3600)
+    max_attempts: int = Field(default=3, ge=1, le=20)
+    retry_backoff_seconds: float = Field(default=5, gt=0, le=3600)
+    approval_required: bool = False
+
+
+class ActionRule(BaseModel):
+    rule_id: str
+    name: str = Field(min_length=1, max_length=200)
+    version: int = Field(default=1, ge=1)
+    event_patterns: list[str] = Field(min_length=1, max_length=30)
+    conditions: list[ActionCondition] = Field(default_factory=list, max_length=100)
+    payload_allowlist: list[str] = Field(default_factory=list, max_length=200)
+    execution_mode: Literal["sequential", "parallel"] = "sequential"
+    stop_on_failure: bool = True
+    steps: list[ActionStep] = Field(min_length=1, max_length=30)
+    status: Literal["draft", "active", "retired"] = "draft"
+    created_by: str = ""
+    approved_by: str = ""
+    created_at: str = Field(default_factory=lambda: utc_now().isoformat())
+
+    @model_validator(mode="after")
+    def validate_steps(self) -> "ActionRule":
+        ids = [step.step_id for step in self.steps]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Action step identifiers must be unique")
+        for step in self.steps:
+            if step.kind in {"webhook", "oauth2_api", "slack", "teams", "email"} and not step.destination and not step.secret_env:
+                raise ValueError(f"{step.kind} action requires a destination or secret_env")
+            if step.kind in {"route", "robot"} and not step.target:
+                raise ValueError(f"{step.kind} action requires a target")
+            if step.kind == "oauth2_api" and not all((step.token_url, step.client_id_env, step.client_secret_env)):
+                raise ValueError("OAuth2 API actions require token_url and credential environment references")
+        return self
+
+
+class ActionAttempt(BaseModel):
+    attempt: int = Field(ge=1)
+    started_at: str
+    finished_at: str
+    outcome: Literal["succeeded", "retry", "failed"]
+    idempotency_key: str
+    response_status: int | None = None
+    response_excerpt: str = Field(default="", max_length=2000)
+    detail: str = Field(default="", max_length=2000)
+
+
+class ActionStepRun(BaseModel):
+    step_id: str
+    name: str
+    kind: str
+    status: Literal["pending", "running", "awaiting_approval", "succeeded", "retry_wait", "failed", "dead_letter", "skipped"] = "pending"
+    attempts: int = Field(default=0, ge=0)
+    next_attempt_at: str | None = None
+    approved_by: str = ""
+    detail: str = Field(default="", max_length=2000)
+    evidence: list[ActionAttempt] = Field(default_factory=list, max_length=100)
+
+
+class ActionRun(BaseModel):
+    run_id: str
+    rule_id: str
+    rule_version: int = Field(ge=1)
+    event_id: str = Field(max_length=200)
+    event_type: str = Field(max_length=200)
+    client_id: str = Field(default="", max_length=100)
+    idempotency_key: str = Field(max_length=200)
+    status: Literal["queued", "running", "awaiting_approval", "retry_wait", "completed", "failed", "dead_letter", "cancelled"] = "queued"
+    event_context: dict[str, Any] = Field(default_factory=dict)
+    steps: list[ActionStepRun]
+    available_at: str = Field(default_factory=lambda: utc_now().isoformat())
+    revision: int = Field(default=0, ge=0)
+    lease_owner: str = ""
+    lease_until: str | None = None
+    created_at: str = Field(default_factory=lambda: utc_now().isoformat())
+    updated_at: str = Field(default_factory=lambda: utc_now().isoformat())
+    completed_at: str | None = None
+
+
 class SelectorSuggestion(BaseModel):
     suggestion_id: str
     workflow_id: str

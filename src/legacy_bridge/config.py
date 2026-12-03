@@ -397,6 +397,19 @@ class NotificationConfig(BaseModel):
     from_address: str = "bridge@example.com"
 
 
+class ActionConfig(BaseModel):
+    enabled: bool = False
+    dispatch_interval_seconds: float = Field(default=1, gt=0, le=300)
+    lease_seconds: float = Field(default=120, gt=0, le=3600)
+    dispatch_batch_size: int = Field(default=100, ge=1, le=1000)
+    worker_concurrency: int = Field(default=4, ge=1, le=100)
+    per_client_concurrency: int = Field(default=2, ge=1, le=100)
+    per_destination_concurrency: int = Field(default=2, ge=1, le=100)
+    max_step_attempts: int = Field(default=10, ge=1, le=20)
+    max_backoff_seconds: float = Field(default=300, gt=0, le=86400)
+    allowed_hosts: list[str] = Field(default_factory=list)
+
+
 class PreflightConfig(BaseModel):
     online_timeout_seconds: float = Field(default=5, gt=0, le=30)
     allowed_hosts: list[str] = Field(default_factory=list)
@@ -429,6 +442,7 @@ class AppConfig(BaseModel):
     temporal: TemporalConfig = Field(default_factory=TemporalConfig)
     access: AccessConfig = Field(default_factory=AccessConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+    actions: ActionConfig = Field(default_factory=ActionConfig)
     preflight: PreflightConfig = Field(default_factory=PreflightConfig)
     promotion: PromotionConfig = Field(default_factory=PromotionConfig)
     sessions: SessionConfig = Field(default_factory=SessionConfig)

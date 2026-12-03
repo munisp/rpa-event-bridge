@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from datetime import datetime, timezone
 
@@ -316,3 +317,86 @@ async def test_async_sdk_streams_server_sent_event_frames():
         assert 'id: 43' in lines
         assert 'event: event.retry' in lines
         assert 'data: {"sequence": 43}' in lines
+
+
+def training_action_calls(path):
+    evaluation = {
+        "name": "Held-out evaluation", "schema_id": "invoice-schema", "schema_version": 1,
+        "profile_id": "client-a-invoice", "profile_version": 2, "sample_ids": ["sample-1"],
+    }
+    rule = {
+        "rule_id": "invoice-actions", "name": "Invoice actions", "event_patterns": ["document.analyzed"],
+        "payload_allowlist": ["client_id"],
+        "steps": [{"step_id": "notify", "name": "Notify", "kind": "webhook",
+                   "destination": "https://actions.example.test/hook"}],
+    }
+    return [
+        ("create_training_sample", (str(path),), {
+            "client_id": "client-a", "document_type": "invoice", "schema_id": "invoice-schema",
+            "profile_id": "client-a-invoice", "schema_version": 1, "profile_version": 1, "split": "evaluation",
+        }),
+        ("list_training_samples", (), {}),
+        ("training_content", ("sample-1",), {}),
+        ("annotate_training_sample", ("sample-1", {"total": 10}), {"absent_fields": ["customer_name"], "actor": "operator"}),
+        ("build_training_revision", ("sample-1",), {"actor": "operator"}),
+        ("evaluate_training_policy", (evaluation,), {}),
+        ("list_document_evaluations", (), {}),
+        ("save_action_rule", (rule,), {}),
+        ("list_action_rules", (), {}),
+        ("activate_action_rule", ("invoice-actions",), {"version": 1, "actor": "approver"}),
+        ("preview_actions", ("document.analyzed", {"client_id": "client-a"}), {}),
+        ("list_action_runs", (), {"status": "retry_wait"}),
+        ("get_action_run", ("run-1",), {}),
+        ("dispatch_actions", (), {}),
+        ("approve_action_run", ("run-1",), {"actor": "approver"}),
+        ("replay_action_run", ("run-1",), {"actor": "operator"}),
+        ("cancel_action_run", ("run-2",), {"actor": "operator"}),
+    ]
+
+
+def assert_training_action_requests(requests, path):
+    assert len(requests) == 17
+    assert requests[0].url.path == "/api/v1/control/documents/training/samples"
+    uploaded = json.loads(requests[0].content)
+    assert base64.b64decode(uploaded["content_base64"]) == path.read_bytes()
+    assert uploaded["filename"] == path.name and uploaded["split"] == "evaluation"
+    assert requests[2].url.path.endswith("/samples/sample-1/content")
+    annotation = json.loads(requests[3].content)
+    assert annotation["absent_fields"] == ["customer_name"] and annotation["actor"] == "operator"
+    assert requests[6].url.path == "/api/v1/control/documents/training/evaluations"
+    assert requests[8].url.path == "/api/v1/control/actions/rules"
+    assert requests[11].url.params["status"] == "retry_wait"
+    assert requests[12].url.path == "/api/v1/control/actions/runs/run-1"
+    assert requests[-1].url.path == "/api/v1/control/actions/runs/run-2/cancel"
+
+
+def test_training_and_action_synchronous_sdk_contract(tmp_path):
+    path = tmp_path / "invoice.pdf"
+    path.write_bytes(b"%PDF-test")
+    requests = []
+    sdk = LegacyBridgeClient("https://bridge.example", API_KEY)
+    sdk.client.close()
+    sdk.client = httpx.Client(
+        base_url="https://bridge.example", transport=httpx.MockTransport(workflow_server(requests)),
+        headers={"X-API-Key": API_KEY},
+    )
+    with sdk:
+        for name, args, kwargs in training_action_calls(path):
+            getattr(sdk, name)(*args, **kwargs)
+    assert_training_action_requests(requests, path)
+
+
+async def test_training_and_action_asynchronous_sdk_contract(tmp_path):
+    path = tmp_path / "invoice.pdf"
+    path.write_bytes(b"%PDF-test")
+    requests = []
+    sdk = AsyncLegacyBridgeClient("https://bridge.example", API_KEY)
+    await sdk.client.aclose()
+    sdk.client = httpx.AsyncClient(
+        base_url="https://bridge.example", transport=httpx.MockTransport(workflow_server(requests)),
+        headers={"X-API-Key": API_KEY},
+    )
+    async with sdk:
+        for name, args, kwargs in training_action_calls(path):
+            await getattr(sdk, name)(*args, **kwargs)
+    assert_training_action_requests(requests, path)
