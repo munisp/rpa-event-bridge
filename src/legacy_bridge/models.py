@@ -130,6 +130,7 @@ class RPAJob(BaseModel):
     event: BridgeEvent
     target_system: SystemName
     operation: str
+    adapter: str = "openrpa"
     mapped_record_id: str | None = None
     status: Literal["queued", "processing", "successful", "retry", "failed"] = "queued"
     robot_id: str | None = None

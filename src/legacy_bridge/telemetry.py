@@ -46,7 +46,7 @@ def configure_telemetry(config: TelemetryConfig, component: str) -> None:
         resource = Resource.create({
             "service.name": f"{config.service_name}-{component}",
             "service.namespace": config.service_name,
-            "service.version": "2.3.0",
+            "service.version": "3.0.0",
             "service.instance.id": os.environ.get("POD_NAME", socket.gethostname()),
             "deployment.environment.name": config.environment,
             "bridge.component": component,
@@ -122,5 +122,7 @@ def duration(name: str, seconds: float, attributes: dict[str, Any] | None = None
 
 
 def flush_telemetry() -> None:
-    trace.get_tracer_provider().force_flush(timeout_millis=3000)
-    metrics.get_meter_provider().force_flush(timeout_millis=3000)
+    for provider in (trace.get_tracer_provider(), metrics.get_meter_provider()):
+        flush = getattr(provider, "force_flush", None)
+        if flush is not None:
+            flush(timeout_millis=3000)

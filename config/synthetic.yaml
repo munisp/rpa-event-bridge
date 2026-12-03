@@ -1,0 +1,87 @@
+# Local-only end-to-end Playwright fixture. Never use these HTTP endpoints in production.
+bus: {mode: nats, url: nats://nats:4222}
+store: {mode: postgres, dsn: postgresql://bridge:bridge@postgres:5432/bridge}
+api: {enabled: true, allow_workflow_replay: true}
+processing: {poll_interval_seconds: 1}
+preflight:
+  allowed_hosts: [synthetic-source, synthetic-target]
+platforms:
+  custom_app:
+    poll_interval_seconds: 1
+    adaptive_polling: true
+    max_poll_interval_seconds: 5
+    polling_jitter_seconds: 0.1
+  salesforce:
+    poll_interval_seconds: 1
+    adaptive_polling: true
+    max_poll_interval_seconds: 5
+routes:
+  - name: custom_to_salesforce
+    event_type: record.changed
+    source: custom_app
+    target: salesforce
+    operation: upsert
+    fields: [name, status]
+  - name: salesforce_to_custom
+    event_type: record.changed
+    source: salesforce
+    target: custom_app
+    operation: upsert
+    fields: [name, status]
+sources:
+  custom_app:
+    mode: playwright
+    poll: &source_poll
+      url: http://synthetic-source:8000/records
+      row_selector: tr.record-row
+      record_id_attribute: data-record-id
+      version_attribute: data-version
+      fields: {name: .record-name, status: .record-status}
+      event_type: record.changed
+  salesforce:
+    mode: playwright
+    poll:
+      <<: *source_poll
+      url: http://synthetic-target:8000/records
+targets:
+  custom_app:
+    mode: playwright
+    operations:
+      upsert: &target_operation
+        steps:
+          - action: goto
+            url: "http://synthetic-source:8000/edit?id={{ event.source_record_id }}"
+          - action: fill
+            label: Name
+            value: "{{ event.payload.name }}"
+          - action: select_option
+            label: Status
+            value: "{{ event.payload.status }}"
+          - action: click
+            role: button
+            name: Save
+        verify:
+          - action: assert_text
+            selector: "#confirmation"
+            value: "Saved {{ event.source_record_id }}"
+  salesforce:
+    mode: playwright
+    operations:
+      upsert:
+        <<: *target_operation
+        steps:
+          - action: goto
+            url: "http://synthetic-target:8000/edit?id={{ event.source_record_id }}"
+          - action: fill
+            label: Name
+            value: "{{ event.payload.name }}"
+          - action: select_option
+            label: Status
+            value: "{{ event.payload.status }}"
+          - action: click
+            role: button
+            name: Save
+        verify:
+          - action: assert_text
+            selector: "#confirmation"
+            value: "Saved {{ event.source_record_id }}"

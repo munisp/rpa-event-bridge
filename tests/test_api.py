@@ -50,6 +50,71 @@ async def api_client():
         yield client, runtime
 
 
+async def test_native_debezium_intake_is_deterministic_and_delete_aware():
+    values = api_config().model_dump(mode="python")
+    values["sources"]["custom_app"] = {
+        "mode": "cdc", "event_type": "record.changed", "delete_event_type": "record.deleted",
+    }
+    values["routes"].append({
+        "name": "delete_to_salesforce", "event_type": "record.deleted",
+        "source": "custom_app", "target": "salesforce", "operation": "delete",
+    })
+    config = AppConfig.model_validate(values)
+    runtime = SimpleNamespace(
+        config=config, store=InMemoryStateStore(), bus=InMemoryEventBus(), orchestrator=None,
+    )
+    app = create_api(runtime, api_key=API_KEY)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge.test",
+        headers={"X-API-Key": API_KEY},
+    ) as client:
+        update = {"payload": {
+            "before": {"id": 41, "name": "Before"}, "after": {"id": 41, "name": "After", "status": "active"},
+            "op": "u", "source": {"ts_ms": 1767225600000, "lsn": 90210},
+        }}
+        first = await client.post("/api/v1/cdc/custom_app", json=update)
+        assert first.status_code == 202, first.text
+        assert first.json()["routes"] == ["custom_to_salesforce"]
+        repeated = await client.post("/api/v1/cdc/custom_app", json=update)
+        assert repeated.json()["event_id"] == first.json()["event_id"]
+        assert repeated.json()["status"] == "duplicate"
+        status = await client.get(f"/api/v1/events/{first.json()['event_id']}")
+        received = next(item for item in status.json()["history"] if item["transition"] == "received")
+        assert "payload" not in received  # The authoritative ledger deliberately excludes event payloads.
+        published = runtime.bus.queues["legacy.bridge.events.custom_app.record.changed"].get_nowait()
+        assert published.payload["name"] == "After"
+        assert published.payload["status"] == "active"
+        assert "before" not in published.payload
+
+        deleted = await client.post("/api/v1/cdc/custom_app", json={"payload": {
+            "before": {"id": 41}, "after": None, "op": "d", "source": {"ts_ms": 1767225601000},
+        }})
+        assert deleted.status_code == 202, deleted.text
+        assert deleted.json()["operation"] == "d"
+        assert deleted.json()["routes"] == ["delete_to_salesforce"]
+        missing = await client.post("/api/v1/cdc/custom_app", json={"payload": {
+            "after": {"name": "missing identity"}, "op": "c",
+        }})
+        assert missing.status_code == 422
+        assert (await client.post("/api/v1/cdc/salesforce", json=update)).status_code == 404
+
+
+async def test_debezium_delete_requires_explicit_route_semantics():
+    values = api_config().model_dump(mode="python")
+    values["sources"]["custom_app"] = {"mode": "cdc"}
+    config = AppConfig.model_validate(values)
+    runtime = SimpleNamespace(config=config, store=InMemoryStateStore(), bus=InMemoryEventBus(), orchestrator=None)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_api(runtime, api_key=API_KEY)),
+        base_url="http://bridge.test", headers={"X-API-Key": API_KEY},
+    ) as client:
+        response = await client.post("/api/v1/cdc/custom_app", json={"payload": {
+            "before": {"id": 41}, "after": None, "op": "d",
+        }})
+        assert response.status_code == 422
+        assert "delete_event_type" in response.json()["detail"]
+
+
 def event_body(**overrides):
     body = {
         "source": "custom_app", "event_type": "record.changed", "record_id": "C-1",

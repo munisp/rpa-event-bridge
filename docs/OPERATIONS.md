@@ -19,8 +19,10 @@ The design does **not** claim exactly-once UI transactions, absolute 100% uptime
 
 ### Integration and event authority
 
-- Arbitrary registered platforms with Playwright, transactional-outbox, simulated, and OpenRPA connectors.
-- Bidirectional routes with explicit event types, operations, and allowed payload fields.
+- Arbitrary registered platforms with Playwright, transactional-outbox, Debezium CDC, database polling, file-drop, simulated, and durable robot connectors.
+- Bidirectional routes with explicit event types, operations, allowed payload fields, and declarative mappings.
+- Interactive preflight, live operational SSE, durable human recovery, reconciliation, and configuration promotion.
+- Versioned connector manifests and reusable connector/route/workflow templates.
 - Deterministic event IDs and idempotency keys.
 - Per-platform concurrency limits and selectable worker pools.
 - Durable retries, dead letters, single replay, and bounded-rate bulk replay.
@@ -123,6 +125,94 @@ cp -R dist ../src/legacy_bridge/console
 ```
 
 The built console uses a network-only navigation strategy. Its service worker caches static assets, not API responses or HTML navigations. It can be installed on a desktop or added to a mobile home screen.
+
+### v3 operations workspaces
+
+The console's **Control plane** navigation exposes each operating stage separately. A clearly labeled demonstration mode exercises the interface without changing production records.
+
+- **Preflight:** run typed checks for active source/target connectors, required secret references, store writes, JetStream, and enabled subsystems. Online checks are optional, bounded, and restricted to exact `preflight.allowed_hosts` entries.
+- **Route designer:** inspect source/event/target flow, edit declarative field mappings, preview a real sample payload, and propose a configuration change. Supported transforms are `direct`, `trim`, `lower`, `upper`, `string`, `integer`, `number`, `boolean`, `iso_date`, `constant`, `lookup`, and `coalesce`. There is no `eval` or connector-submitted Python.
+- **Workflow studio:** retrieve replay counts, missing-locator/fallback diagnostics, and indexed step evidence. Editing creates a new immutable draft and recording session; it never modifies the active version. Accepted selector suggestions also create drafts and still require replay, approval, canary, and activation.
+- **Human inbox:** assign, resolve, or cancel durable authentication, selector, conflict, document, and business tasks. Dead-letter creation automatically classifies and registers applicable tasks. Record a meaningful resolution and correct the underlying cause before replay.
+- **Live operations:** read historical events or connect the authenticated SSE stream. The browser uses `fetch` with API-key/bearer headers or the signed session cookie; credentials are never put in the URL. Sequence numbers support resume and `Last-Event-ID`. This feed is observational, not the exact accounting source.
+- **Notifications:** create deduplicated event-pattern rules and inspect delivery attempts. Webhook, Slack, and Teams destinations require HTTPS and exact `notifications.allowed_webhook_hosts` matching. SMTP uses STARTTLS on the configured host/port. Secret environment references are stored instead of secret values.
+- **Connector catalog:** register semantic-versioned `api_version: v1` manifests with `module:Class` entry-point metadata, capabilities, isolation, and secret references. This endpoint only stores metadata. Install and review connector code through the normal package/supply-chain process; it is never imported by registration.
+- **Capture setup:** generate starting configuration for outbox, Debezium CDC, keyset database polling, file drops, and adaptive Playwright polling. Validate the complete configuration and test the listener against staging before deployment.
+- **Reconciliation:** run a bounded comparison for one route. `source_wins` publishes a correction toward the target; `target_wins` uses the matching reverse route and its event type/target; `merge` publishes explicitly supplied merged fields; `ignore` records a decision without publication.
+- **Sessions & secrets:** register a platform/worker-pool binding, credential reference, storage-state reference, and optional sticky worker. Mark healthy only after attended recovery and connectivity verification. Quarantine or revoke compromised state immediately.
+- **Promotion:** submit typed configuration without embedded secrets. The service computes a SHA-256 digest and atomic owner-only artifact. A different approver must approve the creator's change; production activation additionally requires `promotion.allow_production: true`. Optional Git commits use the configured repository/branch. Activation does not restart workloads.
+- **Document review:** inspect extracted/corrected fields and provenance, save corrections, approve and publish, or reject without publishing. Low-confidence results are held when the control-plane review sink is active. Approved event IDs are deterministic per review.
+- **Robot adapters:** inspect registered robot targets and use the isolated vendor worker. UiPath and Automation Anywhere jobs complete only after verified `target_record_id` output. OpenRPA recordings remain OpenRPA-native. Desktop, virtual-application, mainframe, and packaged-application workers share the same authenticated claim/complete contract.
+
+### OIDC, RBAC, and CSRF
+
+API-key compatibility uses `access.api_key_role` (default `admin`). For browser and bearer authentication, configure the provider's exact issuer and JWKS URLs and map its role claim to one or more of `viewer`, `operator`, `developer`, `approver`, and `admin`:
+
+```yaml
+access:
+  api_key_role: operator
+  oidc:
+    enabled: true
+    issuer: https://identity.example.com/realms/bridge
+    client_id: legacy-event-bridge
+    audience: legacy-event-bridge
+    jwks_url: https://identity.example.com/realms/bridge/protocol/openid-connect/certs
+    authorization_endpoint: https://identity.example.com/realms/bridge/protocol/openid-connect/auth
+    token_endpoint: https://identity.example.com/realms/bridge/protocol/openid-connect/token
+    redirect_url: https://bridge.example.com/api/v1/auth/oidc/callback
+    client_secret_env: BRIDGE_OIDC_CLIENT_SECRET  # optional for a public PKCE client
+    session_secret_env: BRIDGE_OIDC_SESSION_SECRET
+    role_claim: roles
+    scopes: openid profile email
+    session_hours: 8
+    cookie_secure: true
+```
+
+Set a high-entropy `BRIDGE_OIDC_SESSION_SECRET`. Login uses Authorization Code + PKCE, state, nonce, and single-use callback state. Bearer validation accepts only RS256, PS256, or ES256 and requires expiration, issued-at, subject, and issuer claims. The console session is signed HS256, HttpOnly, Strict SameSite, and Secure by default. Cookie-authenticated mutations require `X-CSRF-Token`; `/api/v1/auth/me` returns the token for the in-memory browser client. Logout clears the session cookie.
+
+RBAC is enforced by FastAPI, not hidden buttons. Viewers read operational data; operators recover events/tasks and manage notifications/sessions; developers change workflows/setup/catalog/promotion drafts; approvers approve and activate governed changes; admins bypass role restrictions. Keep API-key admin credentials out of ordinary browser sessions when using finer-grained OIDC roles.
+
+### Notifications and secret providers
+
+Enable notification dispatch and configure exact outbound hosts:
+
+```yaml
+notifications:
+  enabled: true
+  allowed_webhook_hosts: [hooks.slack.com, ops.example.com]
+  dispatch_interval_seconds: 2
+  max_attempts: 5
+  smtp_host: smtp.example.com
+  smtp_port: 587
+  smtp_username_env: BRIDGE_SMTP_USERNAME
+  smtp_password_env: BRIDGE_SMTP_PASSWORD
+  from_address: bridge@example.com
+```
+
+Session records accept `environment`, `kubernetes`, `vault`, or `openbao` references. Configure `sessions.vault_address` and `sessions.vault_token_env` for Vault/OpenBao, or mount Kubernetes secrets beneath `sessions.kubernetes_secret_root`. Local state is confined to `sessions.state_root`, atomically persisted with owner-only permissions. Never place storage-state JSON, passwords, tokens, or webhook secrets in configuration changes or connector manifests.
+
+### CDC and other capture modes
+
+For Debezium, register the source with `mode: cdc`, an explicit `record_id_field`, normal `event_type`, and optional `delete_event_type`. Configure an authenticated HTTP sink using `examples/debezium-http-sink.json`:
+
+```yaml
+sources:
+  custom_app:
+    mode: cdc
+    event_type: record.changed
+    delete_event_type: record.deleted
+    record_id_field: id
+```
+
+The native `/api/v1/cdc/custom_app` endpoint understands the Debezium `payload`, `before`, `after`, `op`, and `source` envelope. It derives deterministic identity from source, record ID, version metadata, and operation. Deletes are rejected unless `delete_event_type` and an accepting route are configured. This endpoint should be used instead of posting an untranslated envelope to `/api/v1/events`.
+
+Database polling uses identifier-whitelisted tables/columns and `(version, record_id)` keyset checkpoints. Raw database version values are retained for subsequent comparisons. File-drop polling accepts confined JSON/JSONL objects with stable identity/version, returns bounded batches, re-reads unacknowledged records, and moves a file only after all its records are acknowledged. Platform-level `poll_interval_seconds`, `adaptive_polling`, `max_poll_interval_seconds`, and `polling_jitter_seconds` control empty/failure backoff independently per platform.
+
+### Commercial robots and desktop/mainframe workers
+
+Set a target mode to `openrpa`, `uipath`, `automation_anywhere`, `desktop`, or `mainframe`. All use the durable job table and `/api/v1/openrpa/jobs/claim` plus `/complete` API; the SDK aliases are `claim_robot_job` and `complete_robot_job`. Keep workers in isolated process/container pools and supply credentials only through their own environment.
+
+`examples/robots/vendor_worker.py` dispatches to concrete UiPath Orchestrator `StartJobs` or Automation Anywhere Control Room `/v3/automations/deploy` clients, polls bounded terminal states, requires verified target output, and reports retry/failure without fabricating a receipt. Run it with `python examples/robots/vendor_worker.py` after setting the documented environment variables. Mocked contract tests are included, but real tenant, release/bot IDs, folder permissions, output arguments, network policy, and vendor versions must be validated in the target environment.
 
 ### Validate and migrate
 

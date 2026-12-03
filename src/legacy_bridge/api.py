@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
+import hashlib
+import json
 import logging
 import os
 import time
@@ -17,7 +18,9 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from .access import AccessManager
 from .config import APIConfig, AppConfig, BrowserStep
+from .control_api import create_control_router
 from .documents.worker import DocumentWorker
 from .models import (
     BridgeEvent, EventLedgerEntry, EventTransition, Observation, SystemName, utc_now,
@@ -236,12 +239,13 @@ class EventIntakeService:
 def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
     config = runtime.config.api
     expected_key = api_key if api_key is not None else os.environ.get(config.api_key_env, "")
-    if not expected_key:
+    if not expected_key and not runtime.config.access.oidc.enabled:
         raise RuntimeError(f"API is enabled but {config.api_key_env} is not set")
+    access = AccessManager(runtime.config.access, expected_key)
     docs_url = "/docs" if config.docs_enabled else None
     app = FastAPI(
         title="Legacy Event Bridge API",
-        version="2.3.0",
+        version="3.0.0",
         docs_url=docs_url,
         redoc_url=None,
         openapi_url="/openapi.json" if config.docs_enabled else None,
@@ -255,9 +259,19 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    async def authorize(x_api_key: str = Header(default="", alias="X-API-Key")) -> None:
-        if not hmac.compare_digest(x_api_key, expected_key):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
+    async def authorize(request: Request):
+        principal = await access.authenticate(request)
+        request.state.principal = principal
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and not principal.is_admin:
+            path = request.url.path
+            required = {"operator"}
+            if any(part in path for part in ("/approve", "/activate", "/canary", "/rollback", "/orchestrations/")):
+                required = {"approver"}
+            elif "/workflow" in path or "/setup/" in path:
+                required = {"developer"}
+            if not required.intersection(principal.roles):
+                raise HTTPException(status_code=403, detail="Insufficient bridge role")
+        return principal
 
     @app.middleware("http")
     async def request_controls(request: Request, call_next) -> Response:
@@ -274,6 +288,45 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
             "method": request.method, "path": path, "status_code": response.status_code,
         })
         return response
+
+    @app.get("/api/v1/auth/oidc/login", include_in_schema=False)
+    async def oidc_login(request: Request):
+        if not access.oidc_enabled:
+            raise HTTPException(status_code=404, detail="OIDC is not enabled")
+        return {"authorization_url": access.login_url(request)}
+
+    @app.get("/api/v1/auth/oidc/callback", include_in_schema=False)
+    async def oidc_callback(request: Request, code: str = "", state: str = ""):
+        if not access.oidc_enabled:
+            raise HTTPException(status_code=404, detail="OIDC is not enabled")
+        # Browser callbacks return to the installed console; API clients retain JSON.
+        # Set the session and CSRF on the exact response object being returned.
+        browser = "text/html" in request.headers.get("accept", "")
+        response: Response = RedirectResponse(url="/console/", status_code=303) if browser else JSONResponse({})
+        principal = await access.complete_login(request, response, code, state)
+        if browser:
+            return response
+        result = JSONResponse({
+            "subject": principal.subject, "roles": list(principal.roles), "csrf_token": principal.csrf,
+        })
+        for name, value in response.raw_headers:
+            if name.lower() in {b"set-cookie", b"x-csrf-token"}:
+                result.raw_headers.append((name, value))
+        return result
+
+    auth_roles = Depends(access.require("viewer", "operator", "developer", "approver"))
+
+    @app.get("/api/v1/auth/me", include_in_schema=False)
+    async def auth_me(principal=auth_roles):
+        return {
+            "subject": principal.subject, "roles": list(principal.roles),
+            "auth_type": principal.auth_type, "csrf_token": principal.csrf,
+        }
+
+    @app.post("/api/v1/auth/logout", include_in_schema=False)
+    async def auth_logout(response: Response, principal=auth_roles):
+        response.delete_cookie("bridge_session", path="/")
+        return {"signed_out": True}
 
     @app.get("/api/v1/platforms", dependencies=[Depends(authorize)])
     async def list_platforms() -> dict[str, Any]:
@@ -295,14 +348,14 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
 
     @app.post("/api/v1/platforms/{platform}/circuit/reset", dependencies=[Depends(authorize)])
     async def reset_platform_circuit(
-        platform: SystemName, body: CircuitResetRequest,
+        platform: SystemName, body: CircuitResetRequest, request: Request,
     ) -> dict[str, Any]:
         if platform not in runtime.config.platforms:
             raise HTTPException(status_code=404, detail="Unknown platform")
         circuit = await runtime.store.reset_platform_circuit(platform)
         observe_circuit(platform, circuit.state, transitioned=True)
         await runtime.store.audit("platform", None, "circuit_reset", {
-            "platform": platform, "actor": body.actor, "generation": circuit.generation,
+            "platform": platform, "actor": access.actor(request.state.principal, body.actor), "generation": circuit.generation,
         })
         return circuit.model_dump(mode="json")
 
@@ -314,6 +367,12 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
             "workflow_replay": config.allow_workflow_replay,
             "temporal": runtime.config.temporal.model_dump(),
             "documents": runtime.config.documents.enabled,
+            "control_plane": hasattr(runtime, "control_plane"),
+            "oidc": runtime.config.access.oidc.enabled,
+            "notifications": runtime.config.notifications.enabled,
+            "promotion": runtime.config.promotion.enabled,
+            "capture_modes": ["playwright", "outbox", "database", "cdc", "file", "simulated"],
+            "robot_modes": ["openrpa", "uipath", "automation_anywhere", "desktop", "mainframe"],
         }
 
     @app.post("/api/v1/setup/preview", dependencies=[Depends(authorize)])
@@ -376,6 +435,43 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         return {
             "event_id": event.event_id, "correlation_id": event.correlation_id,
             "status": "duplicate" if duplicate else "accepted", "routes": routes,
+        }
+
+    @app.post("/api/v1/cdc/{source}", status_code=202, dependencies=[Depends(authorize)])
+    async def ingest_debezium(source: SystemName, body: dict[str, Any]) -> dict[str, Any]:
+        source_config = runtime.config.sources.get(source)
+        if source_config is None or source_config.mode != "cdc":
+            raise HTTPException(status_code=404, detail="CDC source is not registered")
+        message = body.get("payload", body)
+        if not isinstance(message, dict):
+            raise HTTPException(status_code=422, detail="Debezium payload must be an object")
+        operation = str(message.get("op", "r"))
+        after = message.get("after") if isinstance(message.get("after"), dict) else {}
+        before = message.get("before") if isinstance(message.get("before"), dict) else {}
+        record = before if operation == "d" else after
+        if not record and operation != "d" and "op" not in message:
+            record = message
+        record_id = str(record.get(source_config.record_id_field, ""))
+        if not record_id:
+            raise HTTPException(status_code=422, detail=f"CDC record requires {source_config.record_id_field}")
+        event_type = source_config.delete_event_type if operation == "d" else source_config.event_type
+        if not event_type:
+            raise HTTPException(status_code=422, detail="CDC delete received but delete_event_type is not configured")
+        metadata = message.get("source", {}) if isinstance(message.get("source"), dict) else {}
+        version_parts = [metadata.get(key) for key in ("ts_us", "ts_ms", "lsn", "sequence") if metadata.get(key) is not None]
+        version = ":".join(str(item) for item in version_parts) if version_parts else hashlib.sha256(
+            json.dumps(message, sort_keys=True, default=str, separators=(",", ":")).encode(),
+        ).hexdigest()
+        identity = f"debezium:{source}:{record_id}:{version}:{operation}"
+        request = EventIngestRequest(
+            source=source, event_type=event_type, record_id=record_id, version=version,
+            payload=record, event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, identity)),
+        )
+        event, routes, duplicate = await intake.publish(request)
+        return {
+            "event_id": event.event_id, "correlation_id": event.correlation_id,
+            "status": "duplicate" if duplicate else "accepted", "routes": routes,
+            "operation": operation,
         }
 
     @app.get("/api/v1/events/{event_id}", dependencies=[Depends(authorize)])
@@ -478,12 +574,13 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         return {"workflows": [item.model_dump(mode="json") for item in items]}
 
     @app.post("/api/v1/workflow-recordings", status_code=201, dependencies=[Depends(authorize)])
-    async def start_workflow_recording(body: RecordingStartRequest) -> dict[str, Any]:
+    async def start_workflow_recording(body: RecordingStartRequest, request: Request) -> dict[str, Any]:
         identifiers = body.model_dump(exclude={
             "platform", "name", "created_by", "required_successful_replays",
         }, exclude_none=True)
         session = await workflow_call(workflows.start_recording(
-            body.platform, body.name, body.created_by, body.required_successful_replays, **identifiers,
+            body.platform, body.name, access.actor(request.state.principal, body.created_by),
+            body.required_successful_replays, **identifiers,
         ))
         return session.model_dump(mode="json")
 
@@ -510,10 +607,11 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         return workflow.model_dump(mode="json")
 
     @app.post("/api/v1/workflows/import/playwright", status_code=201, dependencies=[Depends(authorize)])
-    async def import_playwright_workflow(body: PlaywrightImportRequest) -> dict[str, Any]:
+    async def import_playwright_workflow(body: PlaywrightImportRequest, request: Request) -> dict[str, Any]:
         try:
             workflow = await workflows.import_playwright(
-                body.platform, body.name, body.source, body.created_by,
+                body.platform, body.name, body.source,
+                access.actor(request.state.principal, body.created_by),
                 body.required_successful_replays, body.sensitive_fields,
             )
         except (ValueError, SyntaxError) as exc:
@@ -546,31 +644,34 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         return workflow.model_dump(mode="json")
 
     @app.post("/api/v1/workflows/{workflow_id}/approve", dependencies=[Depends(authorize)])
-    async def approve_workflow(workflow_id: str, body: WorkflowTransitionRequest) -> dict[str, Any]:
-        workflow = await workflow_call(workflows.transition(workflow_id, "approved", body.actor))
-        await runtime.store.audit("workflow", workflow_id, "approved", {"actor": body.actor})
+    async def approve_workflow(workflow_id: str, body: WorkflowTransitionRequest, request: Request) -> dict[str, Any]:
+        actor = access.actor(request.state.principal, body.actor)
+        workflow = await workflow_call(workflows.transition(workflow_id, "approved", actor))
+        await runtime.store.audit("workflow", workflow_id, "approved", {"actor": actor})
         if runtime.orchestrator is not None:
             try:
-                await runtime.orchestrator.signal_approval(workflow_id, body.actor)
+                await runtime.orchestrator.signal_approval(workflow_id, actor)
             except Exception as exc:
                 log.warning("Approved workflow rollout signal failed", exc_info=True)
                 return {**workflow.model_dump(mode="json"), "orchestration_warning": str(exc)[:500]}
         return workflow.model_dump(mode="json")
 
     @app.post("/api/v1/workflows/{workflow_id}/canary", dependencies=[Depends(authorize)])
-    async def canary_workflow(workflow_id: str, body: WorkflowTransitionRequest) -> dict[str, Any]:
-        workflow = await workflow_call(workflows.transition(workflow_id, "canary", body.actor))
-        await runtime.store.audit("workflow", workflow_id, "canary", {"actor": body.actor})
+    async def canary_workflow(workflow_id: str, body: WorkflowTransitionRequest, request: Request) -> dict[str, Any]:
+        actor = access.actor(request.state.principal, body.actor)
+        workflow = await workflow_call(workflows.transition(workflow_id, "canary", actor))
+        await runtime.store.audit("workflow", workflow_id, "canary", {"actor": actor})
         return workflow.model_dump(mode="json")
 
     @app.post("/api/v1/workflows/{workflow_id}/activate", dependencies=[Depends(authorize)])
-    async def activate_workflow(workflow_id: str, body: WorkflowTransitionRequest) -> dict[str, Any]:
-        workflow = await workflow_call(workflows.transition(workflow_id, "active", body.actor))
-        await runtime.store.audit("workflow", workflow_id, "active", {"actor": body.actor})
+    async def activate_workflow(workflow_id: str, body: WorkflowTransitionRequest, request: Request) -> dict[str, Any]:
+        actor = access.actor(request.state.principal, body.actor)
+        workflow = await workflow_call(workflows.transition(workflow_id, "active", actor))
+        await runtime.store.audit("workflow", workflow_id, "active", {"actor": actor})
         return workflow.model_dump(mode="json")
 
     @app.post("/api/v1/orchestrations/rollouts", status_code=202, dependencies=[Depends(authorize)])
-    async def start_governed_rollout(body: RolloutRequest) -> dict[str, Any]:
+    async def start_governed_rollout(body: RolloutRequest, request: Request) -> dict[str, Any]:
         if runtime.orchestrator is None:
             raise HTTPException(status_code=409, detail="Temporal orchestration is not enabled")
         definition = await workflows.get(body.workflow_id)
@@ -581,7 +682,7 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Temporal rollout unavailable: {exc}") from exc
         await runtime.store.audit("workflow", body.workflow_id, "temporal_rollout_started", {
-            "actor": body.actor, "execution_id": result.execution_id,
+            "actor": access.actor(request.state.principal, body.actor), "execution_id": result.execution_id,
         })
         return result.model_dump(mode="json")
 
@@ -596,14 +697,18 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         return result.model_dump(mode="json")
 
     @app.post("/api/v1/workflows/rollback/{platform}/{name}", dependencies=[Depends(authorize)])
-    async def rollback_workflow(platform: SystemName, name: str, body: WorkflowTransitionRequest) -> dict[str, Any]:
+    async def rollback_workflow(platform: SystemName, name: str, body: WorkflowTransitionRequest, request: Request) -> dict[str, Any]:
         workflow = await workflow_call(workflows.rollback(platform, name))
         if workflow is None:
             raise HTTPException(status_code=404, detail="No validated previous workflow version exists")
         await runtime.store.audit("workflow", workflow.workflow_id, "rollback", {
-            "platform": platform, "name": name, "actor": body.actor,
+            "platform": platform, "name": name,
+            "actor": access.actor(request.state.principal, body.actor),
         })
         return workflow.model_dump(mode="json")
+
+    if hasattr(runtime, "control_plane"):
+        app.include_router(create_control_router(runtime, access))
 
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor

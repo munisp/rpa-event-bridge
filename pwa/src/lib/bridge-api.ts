@@ -1,150 +1,206 @@
-export type Platform = {
-  name: string
-  enabled: boolean
-  worker_pool: string
-  max_concurrency: number
-  source_connector: string | null
-  target_connector: string | null
-  route_count: number
-  circuit_breaker: { enabled: boolean; failure_threshold: number }
-  circuit?: Circuit
+export interface Platform {
+  name: string; enabled: boolean; worker_pool: string; max_concurrency: number
+  base_url?: string; source_connector?: string; target_connector?: string; route_count: number
+  circuit_breaker: { enabled: boolean; failure_threshold: number; recovery_seconds: number }
+  circuit?: { state: string; failure_count: number; generation: number; half_open_inflight: boolean; last_error: string }
 }
-
-export type Circuit = {
-  platform: string
-  state: 'closed' | 'open' | 'half_open'
-  failure_count: number
-  generation: number
-  half_open_inflight: boolean
-  last_error: string
-  updated_at: string
+export interface Route {
+  name: string; event_type: string; source: string; target: string; operation: string
+  fields: string[]; mappings?: FieldMapping[]
 }
-
-export type Route = {
-  name: string
-  event_type: string
-  source: string
-  target: string
-  operation: string
-  fields: string[]
+export interface FieldMapping {
+  source: string; target: string; transform: string; constant?: unknown
+  lookup?: Record<string, unknown>; fallback?: unknown; required?: boolean
 }
-
-export type Workflow = {
-  workflow_id: string
-  platform: string
-  name: string
-  version: number
-  status: 'draft' | 'validated' | 'approved' | 'canary' | 'active' | 'retired'
-  successful_replays: number
-  required_successful_replays: number
-  replay_failures: number
-  last_replay_error: string
-  created_by: string
-  approved_by: string | null
-  updated_at: string
-  steps: Array<Record<string, unknown>>
-  verify: Array<Record<string, unknown>>
+export interface Workflow {
+  workflow_id: string; platform: string; name: string; version: number; status: string
+  created_by: string; approved_by: string; steps: Record<string, unknown>[]
+  verify: Record<string, unknown>[]; successful_replays: number; required_successful_replays: number
+  replay_failures: number; updated_at: string; last_replay_error?: string
 }
-
-export type DeadLetter = {
-  route: string
-  event_id: string
-  error?: string
-  created_at?: string
+export interface DeadLetter {
+  route: string; event_id: string; error: string; payload: Record<string, unknown>; created_at: string
 }
-
-export type Capabilities = {
-  version: string
-  console: boolean
-  workflow_replay: boolean
-  documents: boolean
-  temporal: { enabled: boolean; address: string; namespace: string; task_queue: string }
-}
-
-export type BridgeData = {
-  platforms: Platform[]
-  routes: Route[]
-  workflows: Workflow[]
-  deadLetters: DeadLetter[]
-  capabilities: Capabilities
+export interface BridgeData {
+  platforms: Platform[]; routes: Route[]; workflows: Workflow[]; deadLetters: DeadLetter[]
+  capabilities: { version: string; workflow_replay: boolean; console: boolean; temporal: { enabled: boolean }; oidc?: boolean; notifications?: boolean; promotion?: boolean; capture_modes?: string[]; robot_modes?: string[] }
   counts: { event_count: number; transition_count: number }
 }
-
-export class APIError extends Error {
-  status: number
-  constructor(message: string, status: number) {
-    super(message)
-    this.status = status
-  }
+export interface AuthUser { subject: string; roles: string[]; auth_type: string; csrf_token?: string }
+export type ControlRecord = Record<string, any>
+export interface LiveEvent {
+  sequence: number; event_type: string; platform: string; route: string
+  reference_id: string; detail: string; occurred_at: string
+}
+export interface ControlData {
+  overview: ControlRecord; preflights: ControlRecord[]; routes: Route[]; tasks: ControlRecord[]
+  rules: ControlRecord[]; deliveries: ControlRecord[]; events: LiveEvent[]
+  connectors: ControlRecord[]; templates: ControlRecord[]; runs: ControlRecord[]
+  findings: ControlRecord[]; sessions: ControlRecord[]; changes: ControlRecord[]
+  documents: ControlRecord[]; selectors: ControlRecord[]
+  errors: string[]
 }
 
+const text = (value: unknown, fallback = '') => value === undefined || value === null ? fallback : String(value)
+
 export class BridgeClient {
-  private baseUrl: string
+  baseUrl: string
   private apiKey: string
-  constructor(baseUrl: string, apiKey: string) {
-    this.baseUrl = baseUrl
+  private bearerToken = ''
+  private csrfToken = ''
+  user: AuthUser | null = null
+
+  constructor(baseUrl: string, apiKey = '', bearerToken = '') {
+    this.baseUrl = baseUrl.replace(/\/$/, '')
     this.apiKey = apiKey
+    this.bearerToken = bearerToken
   }
 
-  async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const response = await fetch(`${this.baseUrl.replace(/\/$/, '')}${path}`, {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': this.apiKey,
-        ...init.headers,
-      },
+  private headers(json = true): HeadersInit {
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (json) headers['Content-Type'] = 'application/json'
+    if (this.apiKey) headers['X-API-Key'] = this.apiKey
+    if (this.bearerToken) headers.Authorization = `Bearer ${this.bearerToken}`
+    if (this.csrfToken) headers['X-CSRF-Token'] = this.csrfToken
+    return headers
+  }
+
+  async request<T = Record<string, any>>(path: string, init: RequestInit = {}): Promise<T> {
+    const method = (init.method || 'GET').toUpperCase()
+    const headers = new Headers(this.headers(init.body !== undefined))
+    if (init.headers) new Headers(init.headers).forEach((value, key) => headers.set(key, value))
+    if (['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.delete('X-CSRF-Token')
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      ...init, method, headers, credentials: 'include', cache: 'no-store',
     })
+    const type = response.headers.get('content-type') || ''
+    const payload = type.includes('json') ? await response.json() : { detail: await response.text() }
     if (!response.ok) {
-      const body = await response.json().catch(() => ({ detail: response.statusText }))
-      const detail = Array.isArray(body.detail)
-        ? body.detail.map((item: { msg?: string }) => item.msg || 'Invalid field').join('; ')
-        : body.detail || `Request failed (${response.status})`
-      throw new APIError(String(detail), response.status)
+      const detail = typeof payload.detail === 'string' ? payload.detail : JSON.stringify(payload.detail || payload)
+      throw new Error(`${response.status}: ${detail}`)
     }
-    return response.json() as Promise<T>
+    return payload as T
+  }
+
+  get<T = Record<string, any>>(path: string) { return this.request<T>(path) }
+  post<T = Record<string, any>>(path: string, body: unknown = {}) {
+    return this.request<T>(path, { method: 'POST', body: JSON.stringify(body) })
+  }
+  control<T = Record<string, any>>(path: string, init: RequestInit = {}) {
+    return this.request<T>(`/api/v1/control${path}`, init)
+  }
+  controlPost<T = Record<string, any>>(path: string, body: unknown = {}) {
+    return this.control<T>(path, { method: 'POST', body: JSON.stringify(body) })
+  }
+
+  async me() {
+    this.user = await this.get<AuthUser>('/api/v1/auth/me')
+    this.csrfToken = this.user.csrf_token || ''
+    return this.user
+  }
+  async oidcLogin() {
+    const result = await this.get<{ authorization_url: string }>('/api/v1/auth/oidc/login')
+    window.location.assign(result.authorization_url)
+  }
+  async logout() {
+    await this.post('/api/v1/auth/logout')
+    this.user = null
+    this.csrfToken = ''
   }
 
   async load(): Promise<BridgeData> {
     const [platforms, routes, workflows, deadLetters, capabilities, counts] = await Promise.all([
-      this.request<{ platforms: Platform[] }>('/api/v1/platforms'),
-      this.request<{ routes: Route[] }>('/api/v1/routes'),
-      this.request<{ workflows: Workflow[] }>('/api/v1/workflows'),
-      this.request<{ items: DeadLetter[] }>('/api/v1/dead-letters?limit=100'),
-      this.request<Capabilities>('/api/v1/capabilities'),
-      this.request<{ event_count: number; transition_count: number }>('/api/v1/event-counts'),
+      this.get<{ platforms: Platform[] }>('/api/v1/platforms'),
+      this.get<{ routes: Route[] }>('/api/v1/routes'),
+      this.get<{ items: Workflow[] }>('/api/v1/workflows'),
+      this.get<{ items: DeadLetter[] }>('/api/v1/dead-letters?limit=100'),
+      this.get<BridgeData['capabilities']>('/api/v1/capabilities'),
+      this.get<BridgeData['counts']>('/api/v1/event-counts'),
     ])
-    const withCircuits = await Promise.all(platforms.platforms.map(async (platform) => ({
-      ...platform,
-      circuit: await this.request<Circuit>(`/api/v1/platforms/${platform.name}/circuit`),
-    })))
-    return {
-      platforms: withCircuits,
-      routes: routes.routes,
-      workflows: workflows.workflows,
-      deadLetters: deadLetters.items,
-      capabilities,
-      counts,
+    return { platforms: platforms.platforms, routes: routes.routes, workflows: workflows.items, deadLetters: deadLetters.items, capabilities, counts }
+  }
+
+  async loadControl(): Promise<ControlData> {
+    const queries: [keyof ControlData, string][] = [
+      ['overview', '/overview'], ['preflights', '/preflights'], ['routes', '/routes'],
+      ['tasks', '/tasks'], ['rules', '/notifications/rules'], ['deliveries', '/notifications/deliveries'],
+      ['events', '/events?limit=100'], ['connectors', '/connectors'], ['templates', '/templates'],
+      ['runs', '/reconciliation/runs'], ['findings', '/reconciliation/findings'], ['sessions', '/sessions'],
+      ['changes', '/changes'], ['documents', '/documents'], ['selectors', '/selectors'],
+    ]
+    const settled = await Promise.allSettled(queries.map(([, path]) => this.control<ControlRecord>(path)))
+    const result: ControlRecord = { errors: [] }
+    settled.forEach((item, index) => {
+      const [key, path] = queries[index]
+      if (item.status === 'fulfilled') {
+        const value = item.value
+        result[key] = key === 'overview' ? value : (value.items || value.routes || [])
+      } else if (key !== 'changes' || !String(item.reason).includes('403')) {
+        result.errors.push(`${path}: ${item.reason instanceof Error ? item.reason.message : String(item.reason)}`)
+      }
+    })
+    return result as ControlData
+  }
+
+  async streamEvents(after: number, onEvent: (event: LiveEvent) => void, signal: AbortSignal) {
+    const response = await fetch(`${this.baseUrl}/api/v1/control/events/stream?after=${after}`, {
+      headers: this.headers(false), credentials: 'include', cache: 'no-store', signal,
+    })
+    if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`)
+    if (!response.body) throw new Error('Live event streaming is unavailable in this browser')
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    while (!signal.aborted) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const frames = buffer.split(/\r?\n\r?\n/)
+      buffer = frames.pop() || ''
+      for (const frame of frames) {
+        const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n')
+        if (data) onEvent(JSON.parse(data) as LiveEvent)
+      }
     }
   }
 }
 
 export const demoData: BridgeData = {
   platforms: [
-    { name: 'salesforce', enabled: true, worker_pool: 'revenue', max_concurrency: 2, source_connector: 'playwright', target_connector: 'playwright', route_count: 2, circuit_breaker: { enabled: true, failure_threshold: 5 }, circuit: { platform: 'salesforce', state: 'closed', failure_count: 0, generation: 8, half_open_inflight: false, last_error: '', updated_at: new Date().toISOString() } },
-    { name: 'custom_app', enabled: true, worker_pool: 'revenue', max_concurrency: 2, source_connector: 'outbox', target_connector: 'playwright', route_count: 2, circuit_breaker: { enabled: true, failure_threshold: 5 }, circuit: { platform: 'custom_app', state: 'closed', failure_count: 0, generation: 3, half_open_inflight: false, last_error: '', updated_at: new Date().toISOString() } },
-    { name: 'finance_system', enabled: true, worker_pool: 'backoffice', max_concurrency: 1, source_connector: 'playwright', target_connector: 'openrpa', route_count: 1, circuit_breaker: { enabled: true, failure_threshold: 3 }, circuit: { platform: 'finance_system', state: 'half_open', failure_count: 3, generation: 5, half_open_inflight: true, last_error: 'Authentication probe timed out', updated_at: new Date().toISOString() } },
+    { name: 'custom_app', enabled: true, worker_pool: 'browser-a', max_concurrency: 2, route_count: 2, source_connector: 'playwright', target_connector: 'playwright', circuit_breaker: { enabled: true, failure_threshold: 5, recovery_seconds: 30 }, circuit: { state: 'closed', failure_count: 0, generation: 4, half_open_inflight: false, last_error: '' } },
+    { name: 'salesforce', enabled: true, worker_pool: 'browser-b', max_concurrency: 1, route_count: 2, source_connector: 'playwright', target_connector: 'playwright', circuit_breaker: { enabled: true, failure_threshold: 5, recovery_seconds: 30 }, circuit: { state: 'half_open', failure_count: 5, generation: 3, half_open_inflight: true, last_error: 'Controlled probe after a login timeout' } },
   ],
-  routes: [
-    { name: 'custom_to_salesforce', event_type: 'record.changed', source: 'custom_app', target: 'salesforce', operation: 'upsert', fields: ['name', 'status', 'email'] },
-    { name: 'salesforce_to_custom', event_type: 'record.changed', source: 'salesforce', target: 'custom_app', operation: 'upsert', fields: ['name', 'status', 'email'] },
-    { name: 'invoice_to_finance', event_type: 'invoice.approved', source: 'custom_app', target: 'finance_system', operation: 'create_invoice', fields: ['number', 'total', 'customer'] },
-  ],
-  workflows: [
-    { workflow_id: '2e647f4e-5247-5b1e-a07c-7561828c8521', platform: 'salesforce', name: 'upsert', version: 4, status: 'active', successful_replays: 3, required_successful_replays: 2, replay_failures: 0, last_replay_error: '', created_by: 'integration-admin', approved_by: 'change-manager', updated_at: new Date().toISOString(), steps: [{}, {}, {}, {}, {}], verify: [{}] },
-    { workflow_id: '762a6cf1-cb9e-5e53-87e4-e3adcb2647f0', platform: 'finance_system', name: 'create_invoice', version: 2, status: 'validated', successful_replays: 2, required_successful_replays: 2, replay_failures: 1, last_replay_error: '', created_by: 'finance-admin', approved_by: null, updated_at: new Date(Date.now() - 3600000).toISOString(), steps: [{}, {}, {}], verify: [{}] },
-  ],
-  deadLetters: [{ route: 'invoice_to_finance', event_id: 'evt_01JYX82M7Q', error: 'Authentication probe timed out', created_at: new Date(Date.now() - 7200000).toISOString() }],
-  capabilities: { version: '2.3.0', console: true, workflow_replay: false, documents: true, temporal: { enabled: true, address: 'temporal:7233', namespace: 'production', task_queue: 'legacy-bridge-governance' } },
-  counts: { event_count: 12842, transition_count: 51368 },
+  routes: [{ name: 'customer-to-salesforce', event_type: 'customer.changed', source: 'custom_app', target: 'salesforce', operation: 'upsert', fields: ['name', 'email', 'status'] }, { name: 'status-to-custom-app', event_type: 'account.changed', source: 'salesforce', target: 'custom_app', operation: 'upsert', fields: ['status', 'owner'] }],
+  workflows: [{ workflow_id: 'workflow-custom-app-upsert', platform: 'salesforce', name: 'account-upsert', version: 4, status: 'active', created_by: 'integration-dev', approved_by: 'release-owner', steps: [{ action: 'fill', selector: '#name', value: '{{ event.payload.name }}' }], verify: [{ action: 'assert_text', selector: '[data-save-state]', text: 'Saved' }], successful_replays: 3, required_successful_replays: 2, replay_failures: 0, updated_at: new Date().toISOString() }],
+  deadLetters: [{ route: 'customer-to-salesforce', event_id: '01d4b28e-demo-4e13-a9a2-event', error: 'Save confirmation was not observed; automatic retries exhausted.', payload: { source_record_id: 'CUS-1042', source_version: '18' }, created_at: new Date().toISOString() }],
+  capabilities: { version: '3.0.0-demo', workflow_replay: true, console: true, temporal: { enabled: false }, oidc: true, notifications: true, promotion: true, capture_modes: ['playwright', 'outbox', 'database', 'cdc', 'file'], robot_modes: ['openrpa', 'uipath', 'automation_anywhere', 'desktop', 'mainframe'] },
+  counts: { event_count: 2214, transition_count: 8856 },
+}
+
+export function demoControl(routes: Route[] = demoData.routes): ControlData {
+  return {
+    overview: { open_tasks: 2, open_findings: 1, pending_documents: 1, notifications: true, oidc: true, promotion: true },
+    preflights: [{ report_id: 'preflight-demo', status: 'warning', created_at: new Date().toISOString(), checks: [
+      { component: 'store', status: 'passed', detail: 'PostgreSQL ledger is writable', duration_ms: 8 },
+      { component: 'browser', platform: 'salesforce', status: 'warning', detail: 'Attended authentication recovery required', remediation: 'Assign an operator and complete the approved sign-in flow.', duration_ms: 142 },
+    ] }],
+    routes,
+    tasks: [{ task_id: 'task-demo-auth', kind: 'authentication', title: 'Salesforce sign-in needs attended recovery', platform: 'salesforce', route: 'customer-to-salesforce', status: 'open', created_at: new Date().toISOString(), evidence: { circuit: 'half_open' } }],
+    rules: [{ rule_id: 'critical-webhook', name: 'Critical operations', enabled: true, channel: 'webhook', destination: 'https://ops.example.test/bridge', severity: 'critical', event_patterns: ['*.dead_letter'], dedup_minutes: 15 }],
+    deliveries: [{ delivery_id: 'delivery-demo', rule_id: 'critical-webhook', event_type: 'event.dead_letter', status: 'sent', attempts: 1, created_at: new Date().toISOString() }],
+    events: [{ sequence: 42, event_type: 'event.applied', platform: 'salesforce', route: 'customer-to-salesforce', reference_id: 'CUS-1041', detail: 'Verified target write', occurred_at: new Date().toISOString() }],
+    connectors: [{ connector_id: 'playwright-official', name: 'Playwright browser connector', version: '3.0.0', api_version: 'v1', kind: 'bidirectional', modes: ['playwright'], capabilities: ['record', 'replay', 'semantic-locators'], isolation: 'process', enabled: true }],
+    templates: [{ template_id: 'bidirectional-upsert', name: 'Bidirectional verified upsert', category: 'route', version: '1.0.0', description: 'Two routes with mappings and post-write verification.', approved: true }],
+    runs: [{ run_id: 'recon-demo', route: 'customer-to-salesforce', status: 'completed', scanned: 1284, findings: 1, created_at: new Date().toISOString() }],
+    findings: [{ finding_id: 'finding-demo', run_id: 'recon-demo', route: 'customer-to-salesforce', source_record_id: 'CUS-1042', kind: 'field_mismatch', status: 'open', source: { status: 'Active' }, target: { status: 'Pending' } }],
+    sessions: [{ session_id: 'session-salesforce', platform: 'salesforce', worker_pool: 'browser-b', provider: 'vault', credential_reference: 'legacy/salesforce', state: 'expired', generation: 3, updated_at: new Date().toISOString() }],
+    changes: [{ change_id: 'change-demo', title: 'Tighten Salesforce retry policy', environment: 'staging', status: 'validated', created_by: 'integration-dev', configuration: { processing: { max_attempts: 6 } }, sha256: '0c8f…demo', diff: 'max_attempts: 5 → 6', created_at: new Date().toISOString() }],
+    documents: [{ review_id: 'document-demo', document_id: 'invoice-1042', source: 'custom_app', status: 'corrected', confidence: .71, page_count: 2, engines: ['docling', 'paddleocr'], fields: { invoice_number: 'INV-1042' }, corrected_fields: { total: '1840.00' }, provenance: { total: { page: 2 } }, created_at: new Date().toISOString() }],
+    selectors: [{ suggestion_id: 'selector-demo', workflow_id: 'workflow-custom-app-upsert', step_index: 0, strategy: 'visual_anchor', confidence: .89, status: 'proposed', current: { selector: '#name' }, proposed: { role: 'textbox', name: 'Account name' }, created_at: new Date().toISOString() }],
+    errors: [],
+  }
+}
+
+export function fieldOptions(payload: Record<string, unknown>) {
+  return Object.keys(payload).map(key => ({ key, value: text(payload[key]) }))
 }

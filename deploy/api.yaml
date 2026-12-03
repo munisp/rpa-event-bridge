@@ -32,7 +32,7 @@ spec:
             matchLabels: {app: legacy-bridge, workload: api}
       containers:
         - name: api
-          image: ghcr.io/YOUR_ORG/legacy-event-bridge:2.3.0
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.0.0
           args: ["run", "--config", "/config/production.yaml", "--workload", "api"]
           ports:
             - {name: http, containerPort: 8081}

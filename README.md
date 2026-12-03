@@ -39,6 +39,27 @@ Open-source, bidirectional synchronization between a custom web application and 
 - Installable Bridge Control PWA for guided setup, platform/circuit operations, workflow governance, and recovery.
 - Optional Temporal durable, human-approval-gated rollout orchestration outside the event hot path.
 
+## v3 control plane
+
+The installable PWA and synchronous/asynchronous SDKs now cover the complete operating lifecycle:
+
+1. Interactive connector, authentication, store, bus, network, and secret preflight with remediation.
+2. Visual route discovery, declarative field-mapping editing, sample-payload previews, and governed change submission.
+3. Workflow replay/locator diagnostics, immutable draft revisions, and human-approved vision-assisted selector suggestions.
+4. Durable human recovery inbox for authentication, selector, conflict, document, and business failures.
+5. Authenticated Server-Sent Events operations feed backed by an ordered PostgreSQL sequence; exact accounting still uses the event ledger.
+6. OIDC Authorization Code + PKCE, asymmetric bearer validation, signed HttpOnly sessions, CSRF checks, and viewer/operator/developer/approver/admin RBAC. API keys remain supported.
+7. Deduplicated webhook, Slack, Teams, and STARTTLS email rules with durable delivery attempts.
+8. Versioned `v1` connector manifests and reusable connector, route, and workflow templates; registration never executes submitted code.
+9. Transactional outbox, native Debezium HTTP intake, keyset PostgreSQL polling, acknowledgment-safe JSON/JSONL drops, and adaptive UI polling.
+10. Durable reconciliation runs and explicit source-wins, target-wins, merge, and ignore decisions.
+11. Managed browser-session records and environment, Kubernetes, Vault, or OpenBao secret references resolved at execution time.
+12. Typed configuration validation, immutable SHA-256 artifacts, separation of duties, activation controls, and optional Git commits.
+13. Document correction, provenance review, approval/publication, and rejection without publication.
+14. Shared durable jobs for OpenRPA, UiPath Orchestrator, Automation Anywhere Control Room, desktop/virtual applications, mainframes, and packaged applications.
+
+See [docs/OPERATIONS.md](docs/OPERATIONS.md) for security boundaries and operating procedures. `config/production.example.yaml`, `config/synthetic.yaml`, `examples/debezium-http-sink.json`, and `examples/robots/vendor_worker.py` provide deployable starting points.
+
 ## Architecture
 
 ```text
@@ -98,6 +119,16 @@ curl -H 'X-API-Key: local-development-key' \
   http://127.0.0.1:9080/api/v1/routes
 ```
 
+## Synthetic legacy end-to-end environment
+
+Two disposable browser applications provide real list views, edit forms, verified saves, stable IDs, and incrementing versions:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.synthetic.yml up --build
+```
+
+This override uses `config/synthetic.yaml` for bidirectional Playwright polling and verified writes. It is local-only and uses HTTP service names; do not reuse those endpoints or credentials in production. The same flow is covered by `tests/test_synthetic.py` using real Chromium and an ephemeral HTTP server.
+
 ## Public REST API
 
 Enable `api.enabled` and set the environment variable named by `api.api_key_env`. The application authenticates every request with `X-API-Key`, even when APISIX has already authenticated the consumer. The default maximum request size is 1 MiB; OpenAPI documentation is available at `/docs` on the internal API when `docs_enabled` is true.
@@ -111,6 +142,11 @@ Enable `api.enabled` and set the environment variable named by `api.api_key_env`
 | `POST` | `/api/v1/platforms/{platform}/circuit/reset` | Operator reset after the platform is verified healthy |
 | `GET` | `/api/v1/routes` | Discover accepted routes and owned fields |
 | `POST` | `/api/v1/events` | Durably publish an event; returns HTTP 202 |
+| `POST` | `/api/v1/cdc/{source}` | Translate and durably accept a native Debezium envelope |
+| `GET` | `/api/v1/auth/me` | Read the authenticated OIDC/API-key subject and roles |
+| `GET` | `/api/v1/control/overview` | Read open recovery, reconciliation, and document work |
+| `GET` | `/api/v1/control/events/stream` | Authenticated, ordered live operational SSE (headers/cookies only) |
+| `GET/POST` | `/api/v1/control/*` | Preflight, mappings, tasks, notifications, catalog, reconciliation, sessions, promotion, documents, selectors, and workflow debugging |
 | `GET` | `/api/v1/events/{event_id}` | Route status plus authoritative lifecycle history |
 | `GET` | `/api/v1/event-counts` | Exact unique-event and transition counts with filters |
 | `GET` | `/api/v1/dead-letters` | List unresolved dead letters by optional route and bound |
@@ -202,9 +238,11 @@ The integration uses documented HTTP contracts and does not depend on a particul
 
 ## Bridge Control PWA
 
-Open `/console/` through APISIX. The console supports guided platform/route setup, authenticated YAML validation/export, platform and circuit inspection, Playwright recording/Codegen import, governed rollout, exact event lookup, and dead-letter replay. Setup export does not mutate a running process: review the file, provide secrets through the environment, migrate, and restart through controlled deployment.
+Open `/console/` through APISIX. In addition to guided setup, recording, rollout, and replay, v3 includes preflight, mapping design, workflow debugging, human recovery, live operations, notifications, connector/templates, capture setup, reconciliation, managed sessions, configuration promotion, document validation, and robot-adapter workspaces.
 
-Static console assets are public; all API calls remain authenticated. The operator key is held in memory and never persisted to browser storage. The compiled PWA is included in the Python package; see `pwa/README.md` to rebuild it.
+Use **Continue with OIDC / OAuth2** when OIDC is configured, or API-key compatibility otherwise. OIDC uses Authorization Code + PKCE, a signed Strict/HttpOnly session cookie, and a CSRF token returned by `/api/v1/auth/me`; no token or API key is placed in an SSE query string. Role enforcement remains server-side. Static console assets are public; all API calls remain authenticated. API keys are held in memory and never persisted to browser storage. The compiled PWA and maskable icons are included in the Python package; see `pwa/README.md` to rebuild it.
+
+Setup export still does not mutate a running process. Configuration promotion creates immutable artifacts but does not restart workloads automatically; activation and rollout remain controlled deployment operations.
 
 ## Temporal durable rollout orchestration
 
@@ -469,8 +507,10 @@ result = client.replay_dead_letters(
 | `bridge_workflows` | Immutable workflow versions, replay evidence, approval, and rollout state |
 | `bridge_platform_circuits` | Shared circuit state, generations, and half-open probe ownership |
 | `bridge_event_ledger` | Exact idempotent event lifecycle history and accounting metadata |
+| `bridge_control_records` | Durable preflight, recovery, notification, catalog, reconciliation, session, promotion, document, and selector records |
+| `bridge_control_events` | Cross-replica ordered operational event history for authenticated SSE |
 
-`002_rpa_jobs.sql` adds robot jobs, `003_workflows.sql` adds recording/workflow governance, `004_platform_circuits.sql` adds shared outage state, and `005_event_ledger.sql` adds exact event accounting. `legacy-bridge migrate` applies all packaged SQL migrations in order. Add retention jobs for old audit, write, terminal robot-job, and ledger rows only after establishing compliance and historical-reporting requirements.
+`002_rpa_jobs.sql` adds robot jobs, `003_workflows.sql` adds recording/workflow governance, `004_platform_circuits.sql` adds shared outage state, `005_event_ledger.sql` adds exact event accounting, and `006_control_plane.sql` adds generic robot adapter identity and the v3 control plane. `legacy-bridge migrate` applies all packaged SQL migrations in order. Add retention jobs for old audit, write, terminal robot-job, control-event, and ledger rows only after establishing compliance and historical-reporting requirements.
 
 ## PDF document intelligence
 

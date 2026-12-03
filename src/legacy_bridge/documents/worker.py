@@ -30,6 +30,7 @@ class DocumentWorker:
         processing: ProcessingConfig,
         pipeline: DocumentPipeline | None = None,
         fetcher: DocumentFetcher | None = None,
+        review_sink=None,
     ):
         self.config = config
         self.store = store
@@ -37,6 +38,7 @@ class DocumentWorker:
         self.processing = processing
         self.pipeline = pipeline or DocumentPipeline(config)
         self.fetcher = fetcher or DocumentFetcher(config)
+        self.review_sink = review_sink
 
     @staticmethod
     def claim_route(trigger: DocumentTriggerLike) -> RouteConfig:
@@ -65,18 +67,27 @@ class DocumentWorker:
                 result, result_path = await self.pipeline.analyze(document_id, path)
             engine_label = "+".join(result.engines)
             result_event = self.pipeline.result_event(trigger, event, result, result_path)
-            await self.bus.publish(result_event)
+            review_id = ""
+            if result.review_required and self.review_sink is not None:
+                review = await self.review_sink.register_document_review(
+                    trigger=trigger, event=event, result=result, result_path=result_path,
+                )
+                review_id = review.review_id
+            else:
+                # Low-confidence results never bypass an available human review workspace.
+                await self.bus.publish(result_event)
             await self.store.mark_completed(route, event)
             await self.store.audit(route.name, event.event_id, "document_completed", {
                 "document_id": result.document_id,
                 "sha256": result.sha256,
                 "engines": result.engines,
                 "review_required": result.review_required,
-                "result_event_id": result_event.event_id,
+                "result_event_id": "" if review_id else result_event.event_id,
+                "review_id": review_id,
             })
             DOCUMENTS_COMPLETED.labels(engine_label).inc()
             increment("legacy_bridge_documents_completed_total", {"engine": engine_label})
-            return Outcome(action="ack", detail=result_event.event_id)
+            return Outcome(action="ack", detail=review_id or result_event.event_id)
         except DocumentValidationError as exc:
             DOCUMENTS_FAILED.labels("validation").inc()
             return await self._dead_letter(route, event, str(exc))

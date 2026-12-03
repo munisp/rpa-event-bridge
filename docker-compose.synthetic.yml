@@ -1,0 +1,26 @@
+# Add to the base compose file: docker compose -f docker-compose.yml -f docker-compose.synthetic.yml up --build
+services:
+  synthetic-source:
+    build: .
+    entrypoint: ["python", "-m", "legacy_bridge.synthetic_legacy"]
+    environment: {SYNTHETIC_ROLE: custom_app}
+    command: []
+    restart: unless-stopped
+  synthetic-target:
+    build: .
+    entrypoint: ["python", "-m", "legacy_bridge.synthetic_legacy"]
+    environment: {SYNTHETIC_ROLE: salesforce}
+    command: []
+    restart: unless-stopped
+  bridge:
+    command:
+      - "legacy-bridge migrate --config /app/config/synthetic.yaml && exec legacy-bridge run --config /app/config/synthetic.yaml"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      synthetic-source:
+        condition: service_started
+      synthetic-target:
+        condition: service_started

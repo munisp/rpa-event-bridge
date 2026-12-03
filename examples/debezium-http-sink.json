@@ -1,0 +1,15 @@
+{
+  "name": "legacy-bridge-custom-app-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.http.HttpSink",
+    "topics": "legacy.public.customers",
+    "http.url": "https://bridge.internal.example/api/v1/cdc/custom_app",
+    "http.method": "POST",
+    "http.headers": "Content-Type:application/json,X-API-Key:${env:BRIDGE_API_KEY}",
+    "http.timeout.ms": "10000",
+    "http.retries": "5",
+    "http.retry.interval.ms": "1000",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false"
+  }
+}

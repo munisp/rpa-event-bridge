@@ -918,13 +918,13 @@ class PostgresStateStore(StateStore):
         assert self.pool is not None
         values = (
             job.job_id, job.event.event_id, job.event.model_dump_json(), job.target_system,
-            job.operation, job.mapped_record_id, job.created_at, job.updated_at,
+            job.operation, job.adapter, job.mapped_record_id, job.created_at, job.updated_at,
         )
         async with self.pool.acquire() as connection, connection.transaction():
             row = await connection.fetchrow(
                 """INSERT INTO bridge_rpa_jobs
-                   (job_id,event_id,event_json,target_system,operation,mapped_record_id,created_at,updated_at)
-                   VALUES($1,$2,$3::jsonb,$4,$5,$6,$7,$8)
+                   (job_id,event_id,event_json,target_system,operation,adapter,mapped_record_id,created_at,updated_at)
+                   VALUES($1,$2,$3::jsonb,$4,$5,$6,$7,$8,$9)
                    ON CONFLICT(job_id) DO UPDATE SET status='queued',robot_id=NULL,lease_until=NULL,
                      error='',updated_at=now() WHERE bridge_rpa_jobs.status='retry'
                    RETURNING *""",

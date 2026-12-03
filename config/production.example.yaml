@@ -18,6 +18,51 @@ api:
   docs_enabled: true
   # Prefer the isolated workflow-replay CLI; enable only in a controlled replay environment.
   allow_workflow_replay: false
+# API keys remain compatible. Enable the OIDC block for Authorization Code + PKCE,
+# signed console sessions, CSRF checks, and viewer/operator/developer/approver/admin RBAC.
+access:
+  api_key_role: admin
+  oidc:
+    enabled: false
+    issuer: ""
+    client_id: ""
+    client_secret_env: BRIDGE_OIDC_CLIENT_SECRET
+    audience: ""
+    jwks_url: ""
+    authorization_endpoint: ""
+    token_endpoint: ""
+    redirect_url: ""
+    session_secret_env: BRIDGE_OIDC_SESSION_SECRET
+    role_claim: roles
+    scopes: openid profile email
+    session_hours: 8
+    cookie_secure: true
+notifications:
+  enabled: false
+  dispatch_interval_seconds: 2
+  timeout_seconds: 10
+  max_attempts: 5
+  allowed_webhook_hosts: []
+  smtp_host: ""
+  smtp_port: 587
+  smtp_username_env: BRIDGE_SMTP_USERNAME
+  smtp_password_env: BRIDGE_SMTP_PASSWORD
+  from_address: bridge@example.com
+preflight:
+  online_timeout_seconds: 5
+  allowed_hosts: []
+promotion:
+  enabled: false
+  artifact_dir: artifacts/promotions
+  git_repository: ""
+  git_branch: main
+  allow_production: false
+sessions:
+  provider: environment
+  state_root: artifacts/browser-sessions
+  vault_address: ""
+  vault_token_env: BRIDGE_VAULT_TOKEN
+  kubernetes_secret_root: /var/run/secrets/legacy-bridge
 telemetry:
   enabled: true
   service_name: legacy-event-bridge
@@ -80,6 +125,10 @@ routes:
     target: salesforce
     operation: upsert_customer
     fields: [name, status, email]
+    mappings:
+      - {source: name, target: name, transform: trim, required: true}
+      - {source: status, target: status, transform: lower, required: true}
+      - {source: email, target: email, transform: lower}
   - name: salesforce_customer_to_custom
     event_type: customer.changed
     source: salesforce

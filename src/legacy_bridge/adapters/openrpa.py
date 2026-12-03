@@ -39,6 +39,7 @@ class OpenRPATargetAdapter(TargetAdapter):
             event=event,
             target_system=self.system,
             operation=operation,
+            adapter=getattr(self.config, "mode", "openrpa"),
             mapped_record_id=mapped_record_id,
         ))
         deadline = time.monotonic() + self.config.job_timeout_seconds

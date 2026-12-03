@@ -4,13 +4,17 @@ import asyncio
 import logging
 
 from .adapters.base import SourceAdapter, TargetAdapter
+from .adapters.capture import CDCSourceAdapter, DatabasePollSourceAdapter, FileSourceAdapter
 from .adapters.openrpa import OpenRPATargetAdapter
+from .adapters.robot import ExternalRobotTargetAdapter
 from .adapters.outbox import OutboxSourceAdapter
 from .adapters.playwright_browser import PlaywrightSourceAdapter, PlaywrightTargetAdapter
 from .adapters.simulated import SimulatedAdapter
 from .api import APIServer
 from .bus import EventBus, InMemoryEventBus, NatsEventBus
 from .config import AppConfig
+from .control_plane import ControlPlaneService
+from .control_store import InMemoryControlStore, PostgresControlStore
 from .documents import DocumentWorker
 from .engine import SourcePublisher, SyncEngine
 from .observability import HealthServer, HealthState
@@ -36,15 +40,24 @@ def build_adapters(
             sources[system] = adapter
         elif source_config.mode == "outbox":
             sources[system] = OutboxSourceAdapter(source_config)
+        elif source_config.mode == "database":
+            sources[system] = DatabasePollSourceAdapter(source_config)
+        elif source_config.mode == "file":
+            sources[system] = FileSourceAdapter(source_config)
+        elif source_config.mode == "cdc":
+            sources[system] = CDCSourceAdapter(source_config)
         else:
             sources[system] = PlaywrightSourceAdapter(source_config, system, health)
     for system, target_config in config.targets.items():
         if target_config.mode == "simulated":
             targets[system] = simulated.get(system) or SimulatedAdapter(system)
-        elif target_config.mode == "openrpa":
+        elif target_config.mode in {"openrpa", "uipath", "automation_anywhere", "desktop", "mainframe"}:
             if store is None:
-                raise ValueError("OpenRPA targets require a state store")
-            targets[system] = OpenRPATargetAdapter(target_config, system, store)
+                raise ValueError("Robot targets require a state store")
+            if target_config.mode == "openrpa":
+                targets[system] = OpenRPATargetAdapter(target_config, system, store)
+            else:
+                targets[system] = ExternalRobotTargetAdapter(target_config, system, store)
         else:
             targets[system] = PlaywrightTargetAdapter(target_config, system, health, store=store)
     return sources, targets
@@ -66,8 +79,14 @@ class BridgeRuntime:
             config.availability.host, config.availability.port, self.health
         )
         self.sources, self.targets = build_adapters(config, self.health, self.store)
+        control_store = (
+            InMemoryControlStore() if config.store.mode == "memory"
+            else PostgresControlStore(config.store)
+        )
+        self.control_plane = ControlPlaneService(self, control_store)
         self.engine = SyncEngine(
             self.store, self.bus, self.targets, config.processing, platforms=config.platforms,
+            live=self.control_plane,
         )
         accepted_events = {
             (trigger.source, trigger.event_type) for trigger in config.documents.triggers
@@ -78,16 +97,18 @@ class BridgeRuntime:
         self.publisher = SourcePublisher(
             self.sources, config.routes, self.store, self.bus, config.processing,
             health=self.health, accepted_events=accepted_events, platforms=config.platforms,
-            ledger_routes=ledger_routes,
+            ledger_routes=ledger_routes, live=self.control_plane,
         )
         self.document_worker = DocumentWorker(
-            config.documents, self.store, self.bus, config.processing
+            config.documents, self.store, self.bus, config.processing,
+            review_sink=self.control_plane,
         ) if config.documents.enabled else None
         self.orchestrator = TemporalOrchestrator(config.temporal) if config.temporal.enabled else None
         self.api_server = APIServer(config.api, self) if config.api.enabled else None
 
     async def start(self, enable_health: bool = True) -> None:
         await self.store.start()
+        await self.control_plane.start()
         await self.bus.start()
         if self.orchestrator is not None:
             await self.orchestrator.start()
@@ -154,6 +175,8 @@ class BridgeRuntime:
                         ),
                         name=f"document:{trigger.source}",
                     ))
+            if self.config.notifications.enabled:
+                tasks.append(asyncio.create_task(self._notifications(stop), name="notifications"))
             tasks.append(asyncio.create_task(self._heartbeat(stop), name="heartbeat"))
             log.info("Bridge runtime started", extra={"workers": len(tasks), "workload": workload})
             await stop.wait()
@@ -174,6 +197,19 @@ class BridgeRuntime:
             except asyncio.TimeoutError:
                 pass
 
+    async def _notifications(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.control_plane.dispatch_notifications()
+            except Exception:
+                log.warning("Notification dispatch pass failed", exc_info=True)
+            try:
+                await asyncio.wait_for(
+                    stop.wait(), timeout=self.config.notifications.dispatch_interval_seconds,
+                )
+            except asyncio.TimeoutError:
+                pass
+
     async def close(self) -> None:
         self.health.ready = False
         if self.api_server is not None:
@@ -184,5 +220,6 @@ class BridgeRuntime:
         if self.orchestrator is not None:
             await self.orchestrator.close()
         await self.bus.close()
+        await self.control_plane.close()
         await self.store.close()
         flush_telemetry()

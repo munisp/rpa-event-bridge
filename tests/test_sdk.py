@@ -209,3 +209,110 @@ async def test_workflow_and_bulk_replay_asynchronous_sdk_contract():
     imported = json.loads(requests[5].content)
     assert imported["sensitive_fields"] == {"password": "LEGACY_PASSWORD"}
     assert requests[-1].url.path == "/api/v1/dead-letters/replay"
+
+
+async def test_v3_control_plane_sdk_contracts():
+    requests: list[httpx.Request] = []
+    transport = httpx.MockTransport(workflow_server(requests))
+    async_sdk = AsyncLegacyBridgeClient("https://bridge.example", API_KEY)
+    await async_sdk.client.aclose()
+    async_sdk.client = httpx.AsyncClient(
+        base_url="https://bridge.example", transport=transport,
+        headers={"X-API-Key": API_KEY},
+    )
+    async with async_sdk:
+        await async_sdk.run_preflight(["salesforce"], online=True)
+        await async_sdk.preview_mapping({"name": "Ada"}, [{"source": "name", "target": "customer"}])
+        await async_sdk.list_human_tasks("open")
+        await async_sdk.update_human_task("task-1", "assign", actor="operator")
+        await async_sdk.save_notification_rule({"name": "Failures"})
+        await async_sdk.register_connector({"name": "Connector", "version": "1.0.0"})
+        await async_sdk.save_template({"name": "Template"})
+        await async_sdk.run_reconciliation("route-a")
+        await async_sdk.resolve_reconciliation("finding-1", "source_wins")
+        await async_sdk.register_browser_session({"platform": "salesforce"})
+        await async_sdk.transition_browser_session("session-1", "healthy")
+        await async_sdk.create_change("Release", "staging", {}, actor="developer")
+        await async_sdk.approve_change("change-1")
+        await async_sdk.activate_change("change-1")
+        await async_sdk.correct_document("review-1", {"total": "5"})
+        await async_sdk.approve_document("review-1")
+        await async_sdk.reject_document("review-2", "Duplicate")
+        await async_sdk.suggest_selector({"workflow_id": "workflow-1"})
+        await async_sdk.resolve_selector("suggestion-1", "accepted")
+        await async_sdk.debug_workflow("workflow-1")
+        await async_sdk.revise_workflow("workflow-1", [], [], actor="developer")
+        await async_sdk.claim_robot_job("robot-1", "salesforce")
+    assert requests[0].url.path == "/api/v1/control/preflights"
+    assert requests[-1].url.path == "/api/v1/openrpa/jobs/claim"
+    assert all(request.url.path for request in requests)
+
+
+def test_v3_sync_sdk_and_bearer_authentication():
+    requests: list[httpx.Request] = []
+
+    def bearer_server(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.headers.get("Authorization") != "Bearer oidc-token":
+            return httpx.Response(401, json={"detail": "Bearer token required"})
+        if request.method != "GET" and request.headers.get("X-CSRF-Token") != "csrf-token":
+            return httpx.Response(403, json={"detail": "CSRF token required"})
+        return httpx.Response(200, json={"path": request.url.path, "status": "ok"})
+
+    sdk = LegacyBridgeClient(
+        "https://bridge.example", bearer_token="oidc-token", csrf_token="csrf-token",
+    )
+    sdk.client.close()
+    sdk.client = httpx.Client(
+        base_url="https://bridge.example", transport=httpx.MockTransport(bearer_server),
+        headers={"Authorization": "Bearer oidc-token", "X-CSRF-Token": "csrf-token"},
+    )
+    with sdk:
+        sdk.run_preflight()
+        sdk.control_get("documents")
+        sdk.control_post("notifications/dispatch")
+    assert [request.url.path for request in requests] == [
+        "/api/v1/control/preflights", "/api/v1/control/documents", "/api/v1/control/notifications/dispatch",
+    ]
+    assert all(request.headers["Authorization"] == "Bearer oidc-token" for request in requests)
+    assert all("X-API-Key" not in request.headers for request in requests)
+    assert requests[0].headers["X-CSRF-Token"] == "csrf-token"
+
+
+def test_sync_sdk_streams_server_sent_event_frames():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/control/events/stream"
+        assert request.url.params["after"] == "41"
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=(
+            b"id: 42\nevent: event.applied\ndata: {\"sequence\": 42}\n\n"
+            b": keepalive\n\n"
+        ))
+    sdk = LegacyBridgeClient("https://bridge.example", API_KEY)
+    sdk.client.close()
+    sdk.client = httpx.Client(
+        base_url="https://bridge.example", transport=httpx.MockTransport(handler),
+        headers={"X-API-Key": API_KEY},
+    )
+    with sdk:
+        lines = list(sdk.stream_live_events(after=41))
+        assert 'id: 42' in lines
+        assert 'event: event.applied' in lines
+        assert 'data: {"sequence": 42}' in lines
+
+
+async def test_async_sdk_streams_server_sent_event_frames():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=(
+            b"id: 43\nevent: event.retry\ndata: {\"sequence\": 43}\n\n"
+        ))
+    sdk = AsyncLegacyBridgeClient("https://bridge.example", API_KEY)
+    await sdk.client.aclose()
+    sdk.client = httpx.AsyncClient(
+        base_url="https://bridge.example", transport=httpx.MockTransport(handler),
+        headers={"X-API-Key": API_KEY},
+    )
+    async with sdk:
+        lines = [line async for line in sdk.stream_live_events()]
+        assert 'id: 43' in lines
+        assert 'event: event.retry' in lines
+        assert 'data: {"sequence": 43}' in lines

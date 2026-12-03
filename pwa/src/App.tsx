@@ -4,11 +4,14 @@ import {
   ChevronRight, CircleAlert, Clock3, CloudDownload, Code2, FileClock, GitBranch,
   KeyRound, LoaderCircle, LockKeyhole, Menu, Network, Plus, RefreshCw,
   RotateCcw, Search, ServerCog, Settings2, ShieldCheck, Unplug, Upload, X, Zap,
+  Bell, BookOpenCheck, Bot, ClipboardCheck, FileCheck2, Inbox, ListChecks, LogIn,
+  LogOut, Radio, Route, ScanSearch, SlidersHorizontal, UserRound,
 } from 'lucide-react'
-import { BridgeClient, demoData, type BridgeData, type Platform, type Workflow } from '@/lib/bridge-api'
+import { BridgeClient, demoControl, demoData, type AuthUser, type BridgeData, type ControlData, type Platform, type Workflow } from '@/lib/bridge-api'
+import ControlWorkspace, { type ControlView } from './ControlWorkspaces'
 import './App.css'
 
-type View = 'overview' | 'setup' | 'platforms' | 'workflows' | 'recovery'
+type View = 'overview' | 'setup' | 'platforms' | 'workflows' | 'recovery' | ControlView
 type Toast = { message: string; tone: 'success' | 'error' }
 
 const nav: Array<{ id: View; label: string; icon: typeof Activity; detail: string }> = [
@@ -18,6 +21,23 @@ const nav: Array<{ id: View; label: string; icon: typeof Activity; detail: strin
   { id: 'workflows', label: 'Workflows', icon: GitBranch, detail: 'Record, validate, release' },
   { id: 'recovery', label: 'Recovery', icon: FileClock, detail: 'Inspect and replay events' },
 ]
+
+const controlNav: Array<{ id: ControlView; label: string; icon: typeof Activity; detail: string }> = [
+  { id: 'preflight', label: 'Preflight', icon: ClipboardCheck, detail: 'Connection assurance' },
+  { id: 'designer', label: 'Route designer', icon: Route, detail: 'Mappings and previews' },
+  { id: 'studio', label: 'Workflow studio', icon: ScanSearch, detail: 'Debug and revise' },
+  { id: 'inbox', label: 'Human inbox', icon: Inbox, detail: 'Owned recovery tasks' },
+  { id: 'live', label: 'Live operations', icon: Radio, detail: 'Authenticated event stream' },
+  { id: 'notifications', label: 'Notifications', icon: Bell, detail: 'Rules and deliveries' },
+  { id: 'catalog', label: 'Connector catalog', icon: BookOpenCheck, detail: 'SDK manifests and templates' },
+  { id: 'capture', label: 'Capture setup', icon: SlidersHorizontal, detail: 'CDC, outbox, files, polling' },
+  { id: 'reconciliation', label: 'Reconciliation', icon: ListChecks, detail: 'Resolve field conflicts' },
+  { id: 'sessions', label: 'Sessions & secrets', icon: ShieldCheck, detail: 'Managed browser state' },
+  { id: 'promotion', label: 'Promotion', icon: GitBranch, detail: 'Git-backed approvals' },
+  { id: 'documents', label: 'Document review', icon: FileCheck2, detail: 'Correct before publish' },
+  { id: 'adapters', label: 'Robot adapters', icon: Bot, detail: 'Desktop and vendor robots' },
+]
+const controlViews = new Set<View>(controlNav.map(item => item.id))
 
 const statusLabels: Record<Workflow['status'], string> = {
   draft: 'Draft', validated: 'Replay validated', approved: 'Approved', canary: 'Canary', active: 'Active', retired: 'Retired',
@@ -40,6 +60,8 @@ function App() {
   const [view, setView] = useState<View>('overview')
   const [client, setClient] = useState<BridgeClient | null>(null)
   const [data, setData] = useState<BridgeData | null>(null)
+  const [control, setControl] = useState<ControlData>(() => demoControl())
+  const [user, setUser] = useState<AuthUser | null>(null)
   const [demo, setDemo] = useState(false)
   const [baseUrl, setBaseUrl] = useState(window.location.origin)
   const [apiKey, setApiKey] = useState('')
@@ -68,19 +90,33 @@ function App() {
     }
   }, [client, demo, notify])
 
+  const refreshControl = useCallback(async (activeClient = client) => {
+    if (demo || !activeClient) return
+    try { setControl(await activeClient.loadControl()) }
+    catch (error) { notify(error instanceof Error ? error.message : 'Unable to refresh control plane', 'error') }
+  }, [client, demo, notify])
+
   useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => { if (controlViews.has(view)) void refreshControl() }, [refreshControl, view])
+
+  async function establish(next: BridgeClient) {
+    const identity = await next.me()
+    const [nextData, nextControl] = await Promise.all([next.load(), next.loadControl()])
+    setClient(next)
+    setUser(identity)
+    setData(nextData)
+    setControl(nextControl)
+    setActor(identity.auth_type === 'api_key' ? actor : identity.subject)
+    setDemo(false)
+    setApiKey('')
+  }
 
   async function connect(event: React.FormEvent) {
     event.preventDefault()
     setConnecting(true)
     setConnectError('')
     try {
-      const next = new BridgeClient(baseUrl, apiKey)
-      const nextData = await next.load()
-      setClient(next)
-      setData(nextData)
-      setDemo(false)
-      setApiKey('')
+      await establish(new BridgeClient(baseUrl, apiKey))
     } catch (error) {
       setConnectError(error instanceof Error ? error.message : 'Connection failed')
     } finally {
@@ -88,17 +124,52 @@ function App() {
     }
   }
 
+  async function startSSO() {
+    setConnecting(true)
+    setConnectError('')
+    const next = new BridgeClient(baseUrl)
+    try {
+      try { await establish(next) }
+      catch (error) {
+        if (error instanceof Error && !error.message.startsWith('401:')) throw error
+        await next.oidcLogin()
+      }
+    } catch (error) {
+      setConnectError(error instanceof Error ? error.message : 'OIDC sign-in failed')
+      setConnecting(false)
+    }
+  }
+
+  useEffect(() => {
+    if (data || apiKey) return
+    const next = new BridgeClient(baseUrl)
+    setConnecting(true)
+    next.me().then(() => establish(next)).catch(() => undefined).finally(() => setConnecting(false))
+    // Restore an existing OIDC cookie without persisting credentials.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   function startDemo() {
     setDemo(true)
     setData(demoData)
+    setControl(demoControl(demoData.routes))
+    setUser({ subject: 'demo-operator', roles: ['admin'], auth_type: 'demo' })
     setClient(null)
   }
 
   function disconnect() {
     setClient(null)
     setData(null)
+    setControl(demoControl())
+    setUser(null)
     setDemo(false)
     setApiKey('')
+  }
+
+  async function signOut() {
+    try { if (client && !demo) await client.logout() }
+    catch (error) { notify(error instanceof Error ? error.message : 'Sign-out failed', 'error') }
+    finally { disconnect() }
   }
 
   async function action(path: string, body: unknown, success: string) {
@@ -119,7 +190,7 @@ function App() {
   }
 
   if (!data) {
-    return <ConnectionScreen {...{ baseUrl, setBaseUrl, apiKey, setApiKey, connecting, connectError, connect, startDemo }} />
+    return <ConnectionScreen {...{ baseUrl, setBaseUrl, apiKey, setApiKey, connecting, connectError, connect, startDemo, startSSO }} />
   }
 
   const openCircuits = data.platforms.filter((item) => item.circuit?.state !== 'closed').length
@@ -136,22 +207,25 @@ function App() {
         <nav aria-label="Primary navigation">
           <p className="nav-label">Workspace</p>
           {nav.map((item) => <button key={item.id} className={view === item.id ? 'active' : ''} onClick={() => { setView(item.id); setMobileNav(false) }}><item.icon size={17} /><span>{item.label}</span><ChevronRight size={14} /></button>)}
+          <p className="nav-label">Control plane</p>
+          {controlNav.map((item) => <button key={item.id} className={view === item.id ? 'active' : ''} onClick={() => { setView(item.id); setMobileNav(false) }}><item.icon size={17} /><span>{item.label}</span><ChevronRight size={14} /></button>)}
         </nav>
         <div className="sidebar-bottom">
-          <div className="operator-label">Operator identity</div>
-          <label><span className="sr-only">Operator identity</span><input value={actor} onChange={(event) => setActor(event.target.value)} minLength={1} maxLength={200} /></label>
-          <p>Attached to audited changes. No credentials are stored in this browser.</p>
-          <button className="disconnect" onClick={disconnect}><Unplug size={15} />Disconnect</button>
+          <div className="operator-label">{user?.auth_type === 'api_key' ? 'Operator identity' : 'Authenticated identity'}</div>
+          <label><span className="sr-only">Operator identity</span><input value={actor} onChange={(event) => setActor(event.target.value)} readOnly={!!user && user.auth_type !== 'api_key'} minLength={1} maxLength={200} /></label>
+          {user && <div className="role-list"><UserRound size={13} />{user.roles.join(' · ')}</div>}
+          <p>OIDC subjects are authoritative. API-key actor labels remain compatible with existing audits.</p>
+          <button className="disconnect" onClick={() => void signOut()}>{user?.auth_type === 'api_key' ? <Unplug size={15} /> : <LogOut size={15} />}{user?.auth_type === 'api_key' ? 'Disconnect' : 'Sign out'}</button>
         </div>
       </aside>
       {mobileNav && <button className="nav-backdrop" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
       <main>
         <header className="topbar">
           <button className="icon-button menu-button" onClick={() => setMobileNav(true)} aria-label="Open navigation"><Menu size={21} /></button>
-          <div className="breadcrumb"><span>Bridge Control</span><ChevronRight size={13} /><strong>{nav.find((item) => item.id === view)?.label}</strong></div>
+          <div className="breadcrumb"><span>Bridge Control</span><ChevronRight size={13} /><strong>{[...nav, ...controlNav].find((item) => item.id === view)?.label}</strong></div>
           <div className="topbar-actions">
-            <span className="live-indicator"><StatusDot />API CONNECTED</span>
-            <button className="icon-button" onClick={() => void refresh()} disabled={loading || demo} aria-label="Refresh data"><RefreshCw size={17} className={loading ? 'spin' : ''} /></button>
+            <span className="live-indicator"><StatusDot />{demo ? 'DEMO DATA' : 'API CONNECTED'}</span>
+            <button className="icon-button" onClick={() => { void refresh(); if (controlViews.has(view)) void refreshControl() }} disabled={loading || demo} aria-label="Refresh data"><RefreshCw size={17} className={loading ? 'spin' : ''} /></button>
           </div>
         </header>
         {demo && <div className="demo-banner"><CircleAlert size={15} /><span>Demonstration data — actions are local previews, not production changes.</span><button onClick={disconnect}>Connect live API<ArrowRight size={14} /></button></div>}
@@ -161,6 +235,8 @@ function App() {
           {view === 'platforms' && <Platforms data={data} actor={actor} action={action} />}
           {view === 'workflows' && <Workflows data={data} actor={actor} action={action} demo={demo} />}
           {view === 'recovery' && <Recovery data={data} client={client} actor={actor} action={action} demo={demo} />}
+          {controlViews.has(view) && <ControlWorkspace view={view as ControlView} data={control} bridge={data} client={client} demo={demo} actor={actor} user={user} notify={notify} refresh={() => refreshControl()} />}
+          {control.errors.length > 0 && controlViews.has(view) && <div className="control-errors"><CircleAlert size={15} />Some control-plane data could not be loaded. Check your assigned role and API logs.</div>}
         </div>
       </main>
       {toast && <div className={`toast ${toast.tone}`} role="status">{toast.tone === 'success' ? <CheckCircle2 size={18} /> : <CircleAlert size={18} />}<span>{toast.message}</span><button onClick={() => setToast(null)} aria-label="Dismiss notification"><X size={16} /></button></div>}
@@ -170,7 +246,7 @@ function App() {
 
 function ConnectionScreen(props: {
   baseUrl: string; setBaseUrl: (value: string) => void; apiKey: string; setApiKey: (value: string) => void
-  connecting: boolean; connectError: string; connect: (event: React.FormEvent) => void; startDemo: () => void
+  connecting: boolean; connectError: string; connect: (event: React.FormEvent) => void; startDemo: () => void; startSSO: () => void
 }) {
   return <main className="connection-screen">
     <section className="connection-story">
@@ -181,13 +257,15 @@ function ConnectionScreen(props: {
     </section>
     <section className="connection-form-wrap">
       <form onSubmit={props.connect} className="connection-form">
-        <div className="form-heading"><LockKeyhole size={22} /><div><h2>Connect to your bridge</h2><p>Use a dedicated operator API key.</p></div></div>
+        <div className="form-heading"><LockKeyhole size={22} /><div><h2>Connect to your bridge</h2><p>Use enterprise SSO or a dedicated operator API key.</p></div></div>
+        <button className="primary-button" type="button" onClick={() => void props.startSSO()} disabled={props.connecting}><LogIn size={17} />Continue with OIDC / OAuth2</button>
+        <div className="or"><span>or use API-key compatibility</span></div>
         <label>Bridge API URL<input type="url" value={props.baseUrl} onChange={(e) => props.setBaseUrl(e.target.value)} required placeholder="https://bridge.example.com" /></label>
         <label>API key<div className="input-with-icon"><KeyRound size={16} /><input type="password" value={props.apiKey} onChange={(e) => props.setApiKey(e.target.value)} required autoComplete="off" placeholder="Held in memory for this session" /></div></label>
         {props.connectError && <div className="form-error" role="alert"><CircleAlert size={16} />{props.connectError}</div>}
         <button className="primary-button" type="submit" disabled={props.connecting}>{props.connecting ? <LoaderCircle className="spin" size={17} /> : <ArrowRight size={17} />}{props.connecting ? 'Checking connection…' : 'Connect securely'}</button>
         <p className="key-note"><ShieldCheck size={14} />The key is cleared after connection setup and is never written to local storage.</p>
-        <div className="or"><span>or</span></div>
+        <div className="or"><span>or preview</span></div>
         <button className="secondary-button" type="button" onClick={props.startDemo}><Activity size={17} />Explore the operations demo</button>
       </form>
     </section>

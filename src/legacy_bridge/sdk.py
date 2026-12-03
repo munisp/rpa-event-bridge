@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, AsyncIterator, Iterator
 
 import httpx
 
@@ -60,10 +60,16 @@ def _detail(response: httpx.Response) -> str:
 class LegacyBridgeClient:
     """Synchronous Python SDK; suitable for services and OpenIAP Python agents."""
 
-    def __init__(self, base_url: str, api_key: str, timeout: float = 30.0):
-        self.client = httpx.Client(
-            base_url=base_url.rstrip("/"), timeout=timeout, headers={"X-API-Key": api_key}
-        )
+    def __init__(
+        self, base_url: str, api_key: str = "", timeout: float = 30.0,
+        *, bearer_token: str = "", csrf_token: str = "",
+    ):
+        headers = {"X-API-Key": api_key} if api_key else {}
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+        if csrf_token:
+            headers["X-CSRF-Token"] = csrf_token
+        self.client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout, headers=headers)
 
     def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
         response = self.client.request(method, path, **kwargs)
@@ -234,6 +240,84 @@ class LegacyBridgeClient:
     def rollout_status(self, workflow_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/orchestrations/rollouts/{workflow_id}")
 
+    def control_get(self, path: str, **params: Any) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/control/{path.lstrip('/')}", params=params)
+
+    def control_post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/control/{path.lstrip('/')}", json=body or {})
+
+    def run_preflight(self, platforms: list[str] | None = None, online: bool = False) -> dict[str, Any]:
+        return self.control_post("preflights", {"platforms": platforms or [], "online": online})
+
+    def preview_mapping(self, payload: dict[str, Any], mappings: list[dict[str, Any]]) -> dict[str, Any]:
+        return self.control_post("routes/preview", {"payload": payload, "mappings": mappings})
+
+    def list_human_tasks(self, status: str | None = None) -> dict[str, Any]:
+        return self.control_get("tasks", status=status)
+
+    def update_human_task(self, task_id: str, action: str, *, resolution: str = "", actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"tasks/{task_id}", {"action": action, "resolution": resolution, "actor": actor})
+
+    def save_notification_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("notifications/rules", rule)
+
+    def register_connector(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("connectors", manifest)
+
+    def save_template(self, template: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("templates", template)
+
+    def run_reconciliation(self, route: str, *, limit: int = 100, actor: str = "") -> dict[str, Any]:
+        return self.control_post("reconciliation/runs", {"route": route, "limit": limit, "actor": actor})
+
+    def resolve_reconciliation(self, finding_id: str, decision: str, *, merged: dict[str, Any] | None = None, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"reconciliation/findings/{finding_id}", {"decision": decision, "merged": merged, "actor": actor})
+
+    def register_browser_session(self, session: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("sessions", session)
+
+    def transition_browser_session(self, session_id: str, state: str, *, detail: str = "", actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"sessions/{session_id}", {"state": state, "detail": detail, "actor": actor})
+
+    def create_change(self, title: str, environment: str, configuration: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
+        return self.control_post("changes", {"title": title, "environment": environment, "configuration": configuration, "actor": actor})
+
+    def approve_change(self, change_id: str) -> dict[str, Any]:
+        return self.control_post(f"changes/{change_id}/approve")
+
+    def activate_change(self, change_id: str) -> dict[str, Any]:
+        return self.control_post(f"changes/{change_id}/activate")
+
+    def correct_document(self, review_id: str, fields: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/{review_id}/correct", {"fields": fields, "actor": actor})
+
+    def approve_document(self, review_id: str, *, publish: bool = True, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/{review_id}/approve", {"publish": publish, "actor": actor})
+
+    def reject_document(self, review_id: str, resolution: str, *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/{review_id}/reject", {"resolution": resolution, "actor": actor})
+
+    def suggest_selector(self, suggestion: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("selectors", suggestion)
+
+    def resolve_selector(self, suggestion_id: str, decision: str, *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"selectors/{suggestion_id}", {"decision": decision, "actor": actor})
+
+    def debug_workflow(self, workflow_id: str) -> dict[str, Any]:
+        return self.control_get(f"workflows/{workflow_id}/debug")
+
+    def revise_workflow(self, workflow_id: str, steps: list[dict[str, Any]], verify: list[dict[str, Any]], *, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"workflows/{workflow_id}/revisions", {"steps": steps, "verify": verify, "actor": actor})
+
+    def stream_live_events(self, after: int = 0) -> Iterator[str]:
+        with self.client.stream("GET", f"/api/v1/control/events/stream?after={after}") as response:
+            if response.is_error:
+                raise BridgeAPIError(response.status_code, _detail(response))
+            yield from response.iter_lines()
+
+    claim_robot_job = claim_openrpa_job
+    complete_robot_job = complete_openrpa_job
+
     def close(self) -> None:
         self.client.close()
 
@@ -247,10 +331,16 @@ class LegacyBridgeClient:
 class AsyncLegacyBridgeClient:
     """Async Python SDK with the same API surface as LegacyBridgeClient."""
 
-    def __init__(self, base_url: str, api_key: str, timeout: float = 30.0):
-        self.client = httpx.AsyncClient(
-            base_url=base_url.rstrip("/"), timeout=timeout, headers={"X-API-Key": api_key}
-        )
+    def __init__(
+        self, base_url: str, api_key: str = "", timeout: float = 30.0,
+        *, bearer_token: str = "", csrf_token: str = "",
+    ):
+        headers = {"X-API-Key": api_key} if api_key else {}
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+        if csrf_token:
+            headers["X-CSRF-Token"] = csrf_token
+        self.client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout, headers=headers)
 
     async def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
         response = await self.client.request(method, path, **kwargs)
@@ -420,6 +510,85 @@ class AsyncLegacyBridgeClient:
 
     async def rollout_status(self, workflow_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/api/v1/orchestrations/rollouts/{workflow_id}")
+
+    async def control_get(self, path: str, **params: Any) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/control/{path.lstrip('/')}", params=params)
+
+    async def control_post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/control/{path.lstrip('/')}", json=body or {})
+
+    async def run_preflight(self, platforms: list[str] | None = None, online: bool = False) -> dict[str, Any]:
+        return await self.control_post("preflights", {"platforms": platforms or [], "online": online})
+
+    async def preview_mapping(self, payload: dict[str, Any], mappings: list[dict[str, Any]]) -> dict[str, Any]:
+        return await self.control_post("routes/preview", {"payload": payload, "mappings": mappings})
+
+    async def list_human_tasks(self, status: str | None = None) -> dict[str, Any]:
+        return await self.control_get("tasks", status=status)
+
+    async def update_human_task(self, task_id: str, action: str, *, resolution: str = "", actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"tasks/{task_id}", {"action": action, "resolution": resolution, "actor": actor})
+
+    async def save_notification_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("notifications/rules", rule)
+
+    async def register_connector(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("connectors", manifest)
+
+    async def save_template(self, template: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("templates", template)
+
+    async def run_reconciliation(self, route: str, *, limit: int = 100, actor: str = "") -> dict[str, Any]:
+        return await self.control_post("reconciliation/runs", {"route": route, "limit": limit, "actor": actor})
+
+    async def resolve_reconciliation(self, finding_id: str, decision: str, *, merged: dict[str, Any] | None = None, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"reconciliation/findings/{finding_id}", {"decision": decision, "merged": merged, "actor": actor})
+
+    async def register_browser_session(self, session: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("sessions", session)
+
+    async def transition_browser_session(self, session_id: str, state: str, *, detail: str = "", actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"sessions/{session_id}", {"state": state, "detail": detail, "actor": actor})
+
+    async def create_change(self, title: str, environment: str, configuration: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post("changes", {"title": title, "environment": environment, "configuration": configuration, "actor": actor})
+
+    async def approve_change(self, change_id: str) -> dict[str, Any]:
+        return await self.control_post(f"changes/{change_id}/approve")
+
+    async def activate_change(self, change_id: str) -> dict[str, Any]:
+        return await self.control_post(f"changes/{change_id}/activate")
+
+    async def correct_document(self, review_id: str, fields: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/{review_id}/correct", {"fields": fields, "actor": actor})
+
+    async def approve_document(self, review_id: str, *, publish: bool = True, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/{review_id}/approve", {"publish": publish, "actor": actor})
+
+    async def reject_document(self, review_id: str, resolution: str, *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/{review_id}/reject", {"resolution": resolution, "actor": actor})
+
+    async def suggest_selector(self, suggestion: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("selectors", suggestion)
+
+    async def resolve_selector(self, suggestion_id: str, decision: str, *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"selectors/{suggestion_id}", {"decision": decision, "actor": actor})
+
+    async def debug_workflow(self, workflow_id: str) -> dict[str, Any]:
+        return await self.control_get(f"workflows/{workflow_id}/debug")
+
+    async def revise_workflow(self, workflow_id: str, steps: list[dict[str, Any]], verify: list[dict[str, Any]], *, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"workflows/{workflow_id}/revisions", {"steps": steps, "verify": verify, "actor": actor})
+
+    async def stream_live_events(self, after: int = 0) -> AsyncIterator[str]:
+        async with self.client.stream("GET", f"/api/v1/control/events/stream?after={after}") as response:
+            if response.is_error:
+                raise BridgeAPIError(response.status_code, _detail(response))
+            async for line in response.aiter_lines():
+                yield line
+
+    claim_robot_job = claim_openrpa_job
+    complete_robot_job = complete_openrpa_job
 
     async def close(self) -> None:
         await self.client.aclose()

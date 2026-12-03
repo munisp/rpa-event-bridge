@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "legacy-event-bridge"
-version = "2.3.0"
+version = "3.0.0"
 description = "Open-source, bidirectional, event-driven integration for legacy web applications"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,6 +25,7 @@ dependencies = [
   "playwright>=1.44,<2",
   "prometheus-client>=0.20,<1",
   "pydantic>=2.8,<3",
+  "PyJWT[crypto]>=2.8,<3",
   "pypdf>=4,<7",
   "pypdfium2>=4,<6",
   "PyYAML>=6,<7",
@@ -47,7 +48,7 @@ legacy-bridge = "legacy_bridge.cli:main"
 packages = ["src/legacy_bridge"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "pwa", "config", "examples", "deploy", "gateway", "docs", "Dockerfile", "Dockerfile.documents", "docker-compose.yml", "docker-compose.temporal.yml", ".env.example", "README.md", "LICENSE"]
+include = ["src", "tests", "pwa", "config", "examples", "deploy", "gateway", "docs", "Dockerfile", "Dockerfile.documents", "docker-compose.yml", "docker-compose.temporal.yml", "docker-compose.synthetic.yml", ".env.example", "README.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

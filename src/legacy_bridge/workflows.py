@@ -87,6 +87,53 @@ class WorkflowService:
     async def list(self, platform: str | None = None, name: str | None = None) -> list[WorkflowDefinition]:
         return await self.store.list_workflows(platform, name)
 
+    async def create_revision(
+        self, workflow_id: str, actor: str, *, steps: list[BrowserStep],
+        verify: list[BrowserStep] | None = None,
+    ) -> WorkflowDefinition:
+        """Create an immutable draft; never edit an approved or active definition in place."""
+        current = await self.get(workflow_id)
+        if current is None:
+            raise ValueError("Unknown workflow")
+        session = await self.start_recording(
+            current.platform, current.name, actor, current.required_successful_replays,
+            target_record_id=current.target_record_id,
+            target_id_from_url_regex=current.target_id_from_url_regex,
+            target_id_selector=current.target_id_selector,
+            target_id_selector_candidates=current.target_id_selector_candidates,
+            target_id_attribute=current.target_id_attribute,
+        )
+        session.steps = [step.model_copy(deep=True) for step in steps]
+        session.verify = [step.model_copy(deep=True) for step in (verify if verify is not None else current.verify)]
+        await self.store.save_recording_session(session)
+        return await self.complete_recording(session.session_id)
+
+    @staticmethod
+    def debug_evidence(workflow: WorkflowDefinition) -> dict[str, Any]:
+        """Static step diagnostics; remote replay remains separately gated and isolated."""
+        issues = []
+        locator_actions = {"click", "fill", "press", "select_option", "assert_text"}
+        for index, step in enumerate(workflow.steps):
+            has_locator = any(getattr(step, key) is not None for key in (
+                "selector", "role", "label", "text", "test_id", "placeholder",
+            ))
+            if step.action in locator_actions and not has_locator:
+                issues.append({"step_index": index, "severity": "error", "detail": "Action has no locator"})
+            if step.selector and not step.selector_candidates:
+                issues.append({"step_index": index, "severity": "warning", "detail": "No selector fallbacks recorded"})
+            if step.action == "fill" and step.value is None:
+                issues.append({"step_index": index, "severity": "error", "detail": "Fill action has no value"})
+        return {
+            "workflow_id": workflow.workflow_id, "status": workflow.status,
+            "step_count": len(workflow.steps), "verification_count": len(workflow.verify),
+            "successful_replays": workflow.successful_replays,
+            "required_successful_replays": workflow.required_successful_replays,
+            "replay_failures": workflow.replay_failures,
+            "last_replay_error": workflow.last_replay_error,
+            "issues": issues,
+            "steps": [{"index": index, **step.model_dump(mode="json")} for index, step in enumerate(workflow.steps)],
+        }
+
     async def record_replay(
         self, workflow_id: str, successful: bool, detail: str = ""
     ) -> WorkflowDefinition:

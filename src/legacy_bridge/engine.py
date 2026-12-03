@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -21,6 +22,7 @@ from .observability import (
     HealthState,
     observe_circuit,
 )
+from .mapping import mapped_event
 from .models import (
     ApplyResult,
     BridgeEvent,
@@ -74,16 +76,25 @@ class SyncEngine:
         targets: dict[SystemName, TargetAdapter],
         processing: ProcessingConfig,
         platforms: dict[SystemName, PlatformConfig] | None = None,
+        live=None,
     ):
         self.store = store
         self.bus = bus
         self.targets = targets
         self.processing = processing
         self.platforms = platforms or {}
+        self.live = live
         self.target_semaphores = {
             system: asyncio.Semaphore(platform.max_concurrency)
             for system, platform in self.platforms.items()
         }
+
+    async def _emit(self, event_type: str, route: RouteConfig, event: BridgeEvent, detail: str = "") -> None:
+        if self.live is not None:
+            await self.live.publish(
+                event_type, platform=route.target, route=route.name,
+                reference_id=event.event_id, detail=detail,
+            )
 
     @staticmethod
     def _observe_result(platform: str, permit_generation: int, permit_state: str, circuit) -> None:
@@ -158,6 +169,8 @@ class SyncEngine:
             if original_event.origin != route.source or original_event.event_type != route.event_type:
                 raise PermanentAdapterError("Event does not match route source and event type")
             event = original_event.filtered(route.fields)
+            if route.mappings:
+                event = mapped_event(event, route.mappings)
             previous = await self.store.get_mapping(route, event.source_record_id)
             if previous and not route.allow_stale:
                 comparison = _compare_versions(event.source_version, previous.last_source_version)
@@ -188,6 +201,7 @@ class SyncEngine:
             await self._complete(route, original_event, event, result)
             EVENTS_APPLIED.labels(route.name).inc()
             increment("legacy_bridge_events_applied_total", {"route": route.name})
+            await self._emit("event.applied", route, original_event, result.target_record_id or "applied")
             return Outcome(action="ack", detail="applied")
 
         except PlatformCircuitOpen as exc:
@@ -200,6 +214,7 @@ class SyncEngine:
                 "platform": exc.platform, "state": exc.state,
                 "delay_seconds": exc.retry_after_seconds,
             })
+            await self._emit("event.deferred", route, original_event, detail)
             return Outcome(
                 action="retry", retry_delay_seconds=exc.retry_after_seconds, detail=detail,
             )
@@ -225,6 +240,7 @@ class SyncEngine:
             await self.store.audit(route.name, original_event.event_id, "retry", {
                 "attempt": claim.attempts, "error": str(exc), "delay_seconds": delay,
             })
+            await self._emit("event.retry", route, original_event, str(exc))
             return Outcome(action="retry", retry_delay_seconds=delay, detail=str(exc))
 
     async def _complete(
@@ -246,6 +262,23 @@ class SyncEngine:
         await self.store.mark_dead_letter(route, event, error)
         await self.store.audit(route.name, event.event_id, "dead_letter", {"error": error})
         await self.bus.publish_dead_letter(route, event, error)
+        if self.live is not None:
+            await self._emit("event.dead_letter", route, event, error)
+            lowered = error.lower()
+            kind = (
+                "authentication" if any(word in lowered for word in ("login", "authentication", "captcha", "mfa")) else
+                "selector" if "selector" in lowered or "locator" in lowered else
+                "conflict" if isinstance(error, ConflictError) or "conflict" in lowered else
+                "business"
+            )
+            try:
+                await self.live.create_task(
+                    kind=kind, title=f"Recovery required for {route.name}", platform=route.target,
+                    route=route.name, event_id=event.event_id,
+                    evidence={"error": error[:2000]}, created_by="bridge-runtime",
+                )
+            except Exception:
+                log.warning("Human recovery task creation failed", exc_info=True)
         return Outcome(action="dead_letter", detail=error)
 
 
@@ -261,6 +294,7 @@ class SourcePublisher:
         accepted_events: set[tuple[SystemName, str]] | None = None,
         platforms: dict[SystemName, PlatformConfig] | None = None,
         ledger_routes: list[RouteConfig] | None = None,
+        live=None,
     ):
         self.sources = sources
         self.routes = routes
@@ -271,6 +305,15 @@ class SourcePublisher:
         self.accepted_events = accepted_events or set()
         self.platforms = platforms or {}
         self.ledger_routes = self.routes if ledger_routes is None else ledger_routes
+        self.live = live
+        self.empty_polls: dict[str, int] = {}
+        self.failed_polls: dict[str, int] = {}
+
+    async def _emit(self, event_type: str, system: str, detail: str = "", reference_id: str = "") -> None:
+        if self.live is not None:
+            await self.live.publish(
+                event_type, platform=system, reference_id=reference_id, detail=detail,
+            )
 
     def _matching_routes(self, observation) -> list[RouteConfig]:
         return [
@@ -382,13 +425,29 @@ class SourcePublisher:
                 "system": system, "record_id": observation.record_id, "version": event.source_version,
             })
             published += 1
+            await self._emit("event.published", system, event.event_type, event.event_id)
         return published
 
     async def run(self, system: SystemName, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            delay = self.processing.poll_interval_seconds
+            platform = self.platforms.get(system)
+            base_delay = (
+                platform.poll_interval_seconds
+                if platform and platform.poll_interval_seconds is not None
+                else self.processing.poll_interval_seconds
+            )
+            delay = base_delay
             try:
-                await self.poll_once(system)
+                published = await self.poll_once(system)
+                self.failed_polls[system] = 0
+                if published:
+                    self.empty_polls[system] = 0
+                elif platform and platform.adaptive_polling:
+                    self.empty_polls[system] = self.empty_polls.get(system, 0) + 1
+                    delay = min(
+                        platform.max_poll_interval_seconds,
+                        base_delay * (2 ** min(self.empty_polls[system] - 1, 10)),
+                    )
                 if self.health:
                     self.health.listener_success(system)
             except PlatformCircuitOpen as exc:
@@ -398,12 +457,22 @@ class SourcePublisher:
                 log.warning("Source polling deferred by circuit", extra={
                     "system": system, "state": exc.state, "delay_seconds": delay,
                 })
+                await self._emit("listener.deferred", system, str(exc))
             except Exception as exc:
                 POLL_FAILURES.labels(system).inc()
                 increment("legacy_bridge_poll_failures_total", {"system": system})
                 if self.health:
                     self.health.listener_failure(system, str(exc))
                 log.exception("Source polling failed", extra={"system": system})
+                await self._emit("listener.failed", system, str(exc))
+                if platform and platform.adaptive_polling:
+                    self.failed_polls[system] = self.failed_polls.get(system, 0) + 1
+                    delay = min(
+                        platform.max_poll_interval_seconds,
+                        base_delay * (2 ** min(self.failed_polls[system] - 1, 10)),
+                    )
+            if platform and platform.polling_jitter_seconds:
+                delay += random.uniform(0, platform.polling_jitter_seconds)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=delay)
             except asyncio.TimeoutError:

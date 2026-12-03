@@ -9,6 +9,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .models import SystemName
+from .control_models import FieldMapping
 
 
 class BusConfig(BaseModel):
@@ -41,6 +42,8 @@ class RouteConfig(BaseModel):
     target: SystemName
     operation: str
     fields: list[str] = Field(default_factory=list)
+    mappings: list[FieldMapping] = Field(default_factory=list, max_length=500)
+    conflict_policy: Literal["source_wins", "target_wins", "manual"] = "source_wins"
     allow_stale: bool = False
 
     @model_validator(mode="after")
@@ -157,8 +160,45 @@ class OutboxSourceConfig(BaseModel):
     system: SystemName = "custom_app"
 
 
+class DatabasePollSourceConfig(BaseModel):
+    """Identifier-whitelisted PostgreSQL polling with a monotonically increasing version."""
+
+    mode: Literal["database"]
+    dsn_env: str = "CUSTOM_APP_DATABASE_URL"
+    table: str
+    record_id_column: str = "id"
+    version_column: str = "updated_at"
+    fields: dict[str, str] = Field(default_factory=dict)
+    event_type: str = "record.changed"
+    limit: int = Field(default=100, ge=1, le=1000)
+    system: SystemName = "custom_app"
+
+
+class FileSourceConfig(BaseModel):
+    """Atomic JSON/JSONL drop ingestion; files move to processed only after publication."""
+
+    mode: Literal["file"]
+    input_dir: str
+    processed_dir: str = "artifacts/capture/processed"
+    pattern: str = "*.json*"
+    event_type: str = "record.changed"
+    system: SystemName = "custom_app"
+    limit: int = Field(default=100, ge=1, le=1000)
+
+
+class CDCSourceConfig(BaseModel):
+    """Push-only Debezium/CDC endpoint with explicit record identity and delete routing."""
+
+    mode: Literal["cdc"]
+    system: SystemName = "custom_app"
+    event_type: str = "record.changed"
+    delete_event_type: str = ""
+    record_id_field: str = "id"
+
+
 SourceConfig = Annotated[
-    SimulatedSourceConfig | PlaywrightSourceConfig | OutboxSourceConfig,
+    SimulatedSourceConfig | PlaywrightSourceConfig | OutboxSourceConfig |
+    DatabasePollSourceConfig | FileSourceConfig | CDCSourceConfig,
     Field(discriminator="mode"),
 ]
 
@@ -183,8 +223,18 @@ class OpenRPATargetConfig(BaseModel):
     lease_seconds: int = Field(default=180, ge=30)
 
 
+class ExternalRobotTargetConfig(BaseModel):
+    """Vendor/desktop/mainframe jobs use the same durable claim and verified-completion contract."""
+
+    mode: Literal["uipath", "automation_anywhere", "desktop", "mainframe"]
+    poll_interval_seconds: float = Field(default=1.0, gt=0)
+    job_timeout_seconds: float = Field(default=300, gt=0)
+    lease_seconds: int = Field(default=180, ge=30)
+    terminal_type: Literal["none", "tn3270", "tn5250", "sap_gui", "vdi"] = "none"
+
+
 TargetConfig = Annotated[
-    SimulatedTargetConfig | PlaywrightTargetConfig | OpenRPATargetConfig,
+    SimulatedTargetConfig | PlaywrightTargetConfig | OpenRPATargetConfig | ExternalRobotTargetConfig,
     Field(discriminator="mode"),
 ]
 
@@ -283,6 +333,10 @@ class PlatformConfig(BaseModel):
     owner: str = Field(default="", max_length=200)
     worker_pool: str = Field(default="default", pattern=r"^[a-zA-Z0-9_-]+$")
     max_concurrency: int = Field(default=5, ge=1, le=1000)
+    poll_interval_seconds: float | None = Field(default=None, gt=0, le=86400)
+    max_poll_interval_seconds: float = Field(default=300, gt=0, le=86400)
+    adaptive_polling: bool = False
+    polling_jitter_seconds: float = Field(default=0, ge=0, le=60)
     circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
     metadata: dict[str, str] = Field(default_factory=dict)
 
@@ -296,6 +350,62 @@ class TemporalConfig(BaseModel):
     task_queue: str = "legacy-bridge-governance"
 
 
+class OIDCConfig(BaseModel):
+    enabled: bool = False
+    issuer: str = ""
+    client_id: str = ""
+    client_secret_env: str = "BRIDGE_OIDC_CLIENT_SECRET"
+    audience: str = ""
+    jwks_url: str = ""
+    authorization_endpoint: str = ""
+    token_endpoint: str = ""
+    redirect_url: str = ""
+    session_secret_env: str = "BRIDGE_OIDC_SESSION_SECRET"
+    role_claim: str = "roles"
+    scopes: str = "openid profile email"
+    session_hours: int = Field(default=8, ge=1, le=24)
+    cookie_secure: bool = True
+
+
+class AccessConfig(BaseModel):
+    api_key_role: Literal["viewer", "operator", "developer", "approver", "admin"] = "admin"
+    oidc: OIDCConfig = Field(default_factory=OIDCConfig)
+
+
+class NotificationConfig(BaseModel):
+    enabled: bool = False
+    dispatch_interval_seconds: float = Field(default=2, gt=0, le=300)
+    timeout_seconds: float = Field(default=10, gt=0, le=60)
+    max_attempts: int = Field(default=5, ge=1, le=20)
+    allowed_webhook_hosts: list[str] = Field(default_factory=list)
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username_env: str = "BRIDGE_SMTP_USERNAME"
+    smtp_password_env: str = "BRIDGE_SMTP_PASSWORD"
+    from_address: str = "bridge@example.com"
+
+
+class PreflightConfig(BaseModel):
+    online_timeout_seconds: float = Field(default=5, gt=0, le=30)
+    allowed_hosts: list[str] = Field(default_factory=list)
+
+
+class PromotionConfig(BaseModel):
+    enabled: bool = False
+    artifact_dir: str = "artifacts/promotions"
+    git_repository: str = ""
+    git_branch: str = "main"
+    allow_production: bool = False
+
+
+class SessionConfig(BaseModel):
+    provider: Literal["environment", "kubernetes", "vault", "openbao"] = "environment"
+    state_root: str = "artifacts/browser-sessions"
+    vault_address: str = ""
+    vault_token_env: str = "BRIDGE_VAULT_TOKEN"
+    kubernetes_secret_root: str = "/var/run/secrets/legacy-bridge"
+
+
 class AppConfig(BaseModel):
     bus: BusConfig = Field(default_factory=BusConfig)
     store: StoreConfig = Field(default_factory=StoreConfig)
@@ -305,6 +415,11 @@ class AppConfig(BaseModel):
     availability: AvailabilityConfig = Field(default_factory=AvailabilityConfig)
     documents: DocumentsConfig = Field(default_factory=DocumentsConfig)
     temporal: TemporalConfig = Field(default_factory=TemporalConfig)
+    access: AccessConfig = Field(default_factory=AccessConfig)
+    notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+    preflight: PreflightConfig = Field(default_factory=PreflightConfig)
+    promotion: PromotionConfig = Field(default_factory=PromotionConfig)
+    sessions: SessionConfig = Field(default_factory=SessionConfig)
     platforms: dict[SystemName, PlatformConfig] = Field(default_factory=dict)
     routes: list[RouteConfig]
     sources: dict[SystemName, SourceConfig]
@@ -333,8 +448,9 @@ class AppConfig(BaseModel):
         unknown_synthetic = set(self.availability.synthetic_routes) - set(names)
         if unknown_synthetic:
             raise ValueError(f"Unknown synthetic routes: {sorted(unknown_synthetic)}")
-        if any(target.mode == "openrpa" for target in self.targets.values()) and not self.api.enabled:
-            raise ValueError("OpenRPA targets require api.enabled so robots can claim and complete jobs")
+        robot_modes = {"openrpa", "uipath", "automation_anywhere", "desktop", "mainframe"}
+        if any(target.mode in robot_modes for target in self.targets.values()) and not self.api.enabled:
+            raise ValueError("OpenRPA targets require api.enabled; all robot targets need the authenticated job API")
         if self.documents.enabled:
             if not self.documents.triggers:
                 raise ValueError("Document processing requires at least one trigger")
