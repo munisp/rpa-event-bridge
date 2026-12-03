@@ -1,0 +1,66 @@
+# Container smoke-test configuration. It uses the real NATS/PostgreSQL runtime
+# with simulated business systems, so no external credentials are required.
+bus:
+  mode: nats
+  url: nats://nats:4222
+  stream: LEGACY_BRIDGE
+  subject_prefix: legacy.bridge
+store:
+  mode: postgres
+  dsn: postgresql://bridge:bridge@postgres:5432/bridge
+temporal:
+  enabled: true
+  address: temporal:7233
+  namespace: default
+  task_queue: legacy-bridge-governance
+api:
+  enabled: true
+  host: 0.0.0.0
+  port: 8081
+  api_key_env: BRIDGE_API_KEY
+telemetry:
+  enabled: true
+  environment: development
+  otlp_endpoint: http://otel-collector:4318
+  export_logs: true
+processing:
+  max_attempts: 5
+  retry_base_seconds: 1
+  retry_max_seconds: 60
+  poll_interval_seconds: 2
+  claim_lease_seconds: 180
+  echo_suppression_minutes: 15
+platforms:
+  custom_app:
+    worker_pool: custom-workers
+    max_concurrency: 2
+    circuit_breaker: {enabled: true, failure_threshold: 3, recovery_timeout_seconds: 30}
+  salesforce:
+    worker_pool: salesforce-workers
+    max_concurrency: 2
+    circuit_breaker: {enabled: true, failure_threshold: 3, recovery_timeout_seconds: 30}
+routes:
+  - name: custom_to_salesforce
+    event_type: record.changed
+    source: custom_app
+    target: salesforce
+    operation: upsert
+    fields: [name, status, email]
+  - name: salesforce_to_custom
+    event_type: record.changed
+    source: salesforce
+    target: custom_app
+    operation: upsert
+    fields: [name, status, email]
+sources:
+  custom_app:
+    mode: simulated
+    poll_event_type: record.changed
+  salesforce:
+    mode: simulated
+    poll_event_type: record.changed
+targets:
+  custom_app:
+    mode: simulated
+  salesforce:
+    mode: simulated

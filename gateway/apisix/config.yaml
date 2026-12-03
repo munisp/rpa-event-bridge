@@ -1,0 +1,29 @@
+apisix:
+  node_listen: 9080
+  enable_ipv6: false
+  enable_server_tokens: false
+  tracing: false
+
+deployment:
+  role: data_plane
+  role_data_plane:
+    config_provider: yaml
+
+plugins:
+  - request-id
+  - key-auth
+  - limit-count
+  - prometheus
+  - opentelemetry
+
+plugin_attr:
+  prometheus:
+    export_addr:
+      ip: 0.0.0.0
+      port: 9091
+
+nginx_config:
+  http:
+    enable_access_log: true
+    access_log_format: '{"time":"$time_iso8601","request_id":"$request_id","traceparent":"$opentelemetry_context_traceparent","trace_id":"$opentelemetry_trace_id","consumer":"$consumer_name","method":"$request_method","uri":"$request_uri","status":"$status","duration":"$request_time"}'
+    access_log_format_escape: json

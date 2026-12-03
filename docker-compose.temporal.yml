@@ -1,0 +1,47 @@
+# Optional durable rollout orchestration:
+# docker compose -f docker-compose.yml -f docker-compose.temporal.yml up --build
+services:
+  temporal:
+    image: temporalio/auto-setup:1.28.1
+    environment:
+      DB: postgres
+      DB_PORT: 5432
+      POSTGRES_USER: bridge
+      POSTGRES_PWD: bridge
+      POSTGRES_SEEDS: postgres
+      DBNAME: temporal
+    ports:
+      - "7233:7233"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  bridge:
+    command:
+      - "legacy-bridge migrate --config /app/config/docker-temporal.yaml && exec legacy-bridge run --config /app/config/docker-temporal.yaml"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+      temporal:
+        condition: service_started
+
+  temporal-worker:
+    build: .
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "exec legacy-bridge temporal-worker --config /app/config/docker-temporal.yaml"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_started
+      bridge:
+        condition: service_started
+    environment:
+      BRIDGE_API_KEY: local-development-key
+    restart: unless-stopped

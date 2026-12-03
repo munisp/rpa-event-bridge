@@ -1,0 +1,94 @@
+routes:
+  # Static PWA only. The separate /api/v1 route still requires key-auth.
+  - id: legacy-bridge-console
+    name: legacy-bridge-console
+    uris:
+      - /
+      - /console
+      - /console/*
+    upstream_id: legacy-bridge-api
+    plugins:
+      request-id:
+        include_in_response: true
+      opentelemetry:
+        sampler:
+          name: parent_base
+          options:
+            root:
+              name: trace_id_ratio
+              options:
+                fraction: 0.1
+
+  - id: legacy-bridge-api-v1
+    name: legacy-bridge-api-v1
+    uris:
+      - /api/v1/*
+    upstream_id: legacy-bridge-api
+    plugins:
+      key-auth:
+        header: X-API-Key
+        hide_credentials: false
+      limit-count:
+        count: 120
+        time_window: 60
+        key: consumer_name
+        rejected_code: 429
+        rejected_msg: "Rate limit exceeded"
+        show_limit_quota_header: true
+      request-id:
+        include_in_response: true
+      opentelemetry:
+        sampler:
+          name: parent_base
+          options:
+            root:
+              name: trace_id_ratio
+              options:
+                fraction: 1.0
+
+upstreams:
+  - id: legacy-bridge-api
+    type: roundrobin
+    scheme: http
+    nodes:
+      - host: legacy-bridge-api
+        port: 8081
+        weight: 1
+    retries: 1
+    timeout:
+      connect: 5
+      send: 65
+      read: 65
+
+consumers:
+  - username: openrpa
+    plugins:
+      key-auth:
+        key: local-development-key
+  - username: custom-app
+    plugins:
+      key-auth:
+        key: local-development-key
+
+global_rules:
+  - id: 1
+    plugins:
+      prometheus:
+        prefer_name: true
+
+plugin_metadata:
+  - id: opentelemetry
+    trace_id_source: x-request-id
+    resource:
+      service.name: legacy-bridge-apisix
+    collector:
+      address: otel-collector:4318
+      request_timeout: 3
+    batch_span_processor:
+      drop_on_queue_full: false
+      max_queue_size: 1024
+      batch_timeout: 2
+      inactive_timeout: 1
+      max_export_batch_size: 64
+    set_ngx_var: true
+#END

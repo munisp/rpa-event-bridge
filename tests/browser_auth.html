@@ -1,0 +1,10 @@
+<!doctype html>
+<html><body>
+<input id="username"><input id="password" type="password">
+<button id="login" onclick="
+  if (document.querySelector('#username').value === 'integration' && document.querySelector('#password').value === 'secret') {
+    document.querySelector('#authenticated').textContent = 'Authenticated';
+  } else { document.querySelector('#authenticated').textContent = 'Failed'; }
+">Login</button>
+<div id="authenticated"></div>
+</body></html>

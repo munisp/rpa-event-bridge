@@ -1,0 +1,50 @@
+# Optional: requires a reachable Temporal Server and temporal.enabled in production.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-bridge-temporal-worker
+  labels: {app: legacy-bridge, workload: temporal-worker}
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: legacy-bridge, workload: temporal-worker}
+  template:
+    metadata:
+      labels: {app: legacy-bridge, workload: temporal-worker}
+    spec:
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app: legacy-bridge, workload: temporal-worker}
+      containers:
+        - name: worker
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:2.3.0
+          args: ["temporal-worker", "--config", "/config/production.yaml"]
+          envFrom: [{secretRef: {name: legacy-bridge-secrets}}]
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          readinessProbe:
+            exec: {command: ["python", "-c", "import socket; socket.create_connection(('temporal-frontend.temporal.svc.cluster.local', 7233), 3).close()"]}
+            periodSeconds: 10
+            timeoutSeconds: 5
+      volumes:
+        - name: config
+          configMap: {name: legacy-bridge-config}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: legacy-bridge-temporal-worker
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: legacy-bridge, workload: temporal-worker}

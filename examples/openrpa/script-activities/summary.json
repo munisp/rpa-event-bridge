@@ -1,0 +1,15 @@
+{
+  "items": [
+    {
+      "categoryName": "Legacy Event Bridge",
+      "moduleName": "LegacyBridge",
+      "enable": true,
+      "scripts": [
+        {
+          "enable": true,
+          "dirName": "legacy_bridge"
+        }
+      ]
+    }
+  ]
+}

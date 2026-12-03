@@ -1,0 +1,80 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-bridge-listeners
+  labels: {app: legacy-bridge, workload: listeners}
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: legacy-bridge, workload: listeners}
+  template:
+    metadata:
+      labels: {app: legacy-bridge, workload: listeners}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app: legacy-bridge, workload: listeners}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: legacy-bridge, workload: listeners}
+      containers:
+        - name: bridge
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:2.3.0
+          args: ["run", "--config", "/config/production.yaml", "--workload", "listeners"]
+          ports: [{name: health, containerPort: 8080}]
+          envFrom: [{secretRef: {name: legacy-bridge-secrets}}]
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: browser-state, mountPath: /app/artifacts}
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: "2", memory: 4Gi}
+          startupProbe:
+            httpGet: {path: /live, port: health}
+            periodSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /ready, port: health}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /live, port: health}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+      volumes:
+        - name: config
+          configMap: {name: legacy-bridge-config}
+        - name: browser-state
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: legacy-bridge-listeners
+spec:
+  selector: {app: legacy-bridge, workload: listeners}
+  ports: [{name: health, port: 8080, targetPort: health}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: legacy-bridge-listeners
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: legacy-bridge, workload: listeners}

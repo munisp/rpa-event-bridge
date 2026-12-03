@@ -1,0 +1,50 @@
+# Example: Salesforce UI work is executed by an OpenRPA robot instead of Playwright.
+bus:
+  mode: nats
+  url: ${NATS_URL}
+  stream: LEGACY_BRIDGE
+  replicas: 3
+store:
+  mode: postgres
+  dsn: ${BRIDGE_DATABASE_URL}
+api:
+  enabled: true
+  host: 0.0.0.0
+  port: 8081
+  api_key_env: BRIDGE_API_KEY
+telemetry:
+  enabled: true
+  environment: production
+  otlp_endpoint: http://otel-collector:4318
+  export_logs: true
+platforms:
+  custom_app:
+    worker_pool: custom-workers
+    max_concurrency: 3
+    circuit_breaker: {enabled: true, failure_threshold: 5, recovery_timeout_seconds: 60}
+  salesforce:
+    worker_pool: salesforce-robots
+    max_concurrency: 2
+    circuit_breaker: {enabled: true, failure_threshold: 3, recovery_timeout_seconds: 60}
+routes:
+  - name: custom_customer_to_openrpa
+    event_type: customer.changed
+    source: custom_app
+    target: salesforce
+    operation: upsert_customer
+    fields: [name, status, email]
+sources:
+  custom_app:
+    mode: outbox
+    dsn_env: CUSTOM_APP_DATABASE_URL
+    table: integration_outbox
+  salesforce:
+    mode: simulated
+targets:
+  custom_app:
+    mode: simulated
+  salesforce:
+    mode: openrpa
+    poll_interval_seconds: 1
+    job_timeout_seconds: 300
+    lease_seconds: 180

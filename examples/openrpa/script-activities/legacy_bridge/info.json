@@ -1,0 +1,28 @@
+{
+  "activities": [
+    {
+      "enable": true,
+      "language": "python",
+      "name": "LegacyBridgePublishEvent",
+      "displayName": "Legacy Bridge - Publish Event",
+      "fileName": "publish_event.py",
+      "tooltip": "Publish an idempotent business event through APISIX"
+    },
+    {
+      "enable": true,
+      "language": "python",
+      "name": "LegacyBridgeClaimJob",
+      "displayName": "Legacy Bridge - Claim Job",
+      "fileName": "claim_job.py",
+      "tooltip": "Claim the next durable UI automation job"
+    },
+    {
+      "enable": true,
+      "language": "python",
+      "name": "LegacyBridgeCompleteJob",
+      "displayName": "Legacy Bridge - Complete Job",
+      "fileName": "complete_job.py",
+      "tooltip": "Mark a claimed job successful, retry, or failed"
+    }
+  ]
+}

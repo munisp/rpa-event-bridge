@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legacy-bridge-document-workers
+  labels: {app: legacy-bridge, workload: documents}
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: legacy-bridge, workload: documents}
+  template:
+    metadata:
+      labels: {app: legacy-bridge, workload: documents}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 180
+      containers:
+        - name: documents
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:2.3.0-documents
+          args: ["run", "--config", "/config/production.yaml", "--workload", "documents"]
+          ports: [{name: health, containerPort: 8080}]
+          envFrom: [{secretRef: {name: legacy-bridge-secrets}}]
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: documents, mountPath: /app/artifacts/documents}
+            - {name: browser-state, mountPath: /app/artifacts/browser}
+          resources:
+            requests: {cpu: "2", memory: 8Gi}
+            limits: {cpu: "6", memory: 20Gi}
+            # Add a GPU limit here only after selecting a device-specific image.
+          startupProbe:
+            httpGet: {path: /live, port: health}
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: {path: /ready, port: health}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /live, port: health}
+            periodSeconds: 15
+            timeoutSeconds: 3
+      volumes:
+        - name: config
+          configMap: {name: legacy-bridge-config}
+        - name: documents
+          persistentVolumeClaim: {claimName: legacy-bridge-documents}
+        - name: browser-state
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: legacy-bridge-document-workers
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: legacy-bridge, workload: documents}

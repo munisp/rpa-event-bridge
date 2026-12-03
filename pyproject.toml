@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "legacy-event-bridge"
+version = "2.3.0"
+description = "Open-source, bidirectional, event-driven integration for legacy web applications"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Legacy Event Bridge contributors"}]
+dependencies = [
+  "asyncpg>=0.29,<1",
+  "fastapi>=0.115,<1",
+  "httpx>=0.27,<1",
+  "Jinja2>=3.1,<4",
+  "nats-py>=2.6,<3",
+  "opentelemetry-api>=1.30,<2",
+  "opentelemetry-sdk>=1.30,<2",
+  "opentelemetry-exporter-otlp-proto-http>=1.30,<2",
+  "opentelemetry-instrumentation-asyncpg>=0.51b0,<1",
+  "opentelemetry-instrumentation-fastapi>=0.51b0,<1",
+  "opentelemetry-instrumentation-httpx>=0.51b0,<1",
+  "playwright>=1.44,<2",
+  "prometheus-client>=0.20,<1",
+  "pydantic>=2.8,<3",
+  "pypdf>=4,<7",
+  "pypdfium2>=4,<6",
+  "PyYAML>=6,<7",
+  "uvicorn[standard]>=0.30,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "pytest-asyncio>=0.23,<2", "reportlab>=4,<5"]
+temporal = ["temporalio>=1.12,<2"]
+documents = [
+  "docling>=2,<3",
+  "paddleocr>=3,<4",
+  "paddlepaddle>=3,<4",
+]
+
+[project.scripts]
+legacy-bridge = "legacy_bridge.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/legacy_bridge"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "pwa", "config", "examples", "deploy", "gateway", "docs", "Dockerfile", "Dockerfile.documents", "docker-compose.yml", "docker-compose.temporal.yml", ".env.example", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q"

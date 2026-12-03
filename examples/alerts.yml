@@ -1,0 +1,65 @@
+groups:
+  - name: legacy-bridge-revenue-critical
+    rules:
+      - alert: LegacyListenerDown
+        expr: legacy_bridge_listener_healthy == 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "Legacy listener {{ $labels.system }} is unhealthy"
+      - alert: LegacyAuthenticationRequired
+        expr: legacy_bridge_authenticated == 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "Legacy authentication failed for {{ $labels.system }}"
+      - alert: LegacyDeadLetterCreated
+        expr: increase(legacy_bridge_dead_letters_total[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "A mission-critical event entered the dead-letter state"
+      - alert: LegacySyntheticTransactionFailed
+        expr: increase(legacy_bridge_synthetic_failure_total[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Synthetic transaction failed for {{ $labels.route }}"
+      - alert: LegacyDocumentFailures
+        expr: increase(legacy_bridge_documents_failed_total[15m]) > 5
+        labels: {severity: warning}
+        annotations:
+          summary: "Document intelligence failures exceed the warning threshold"
+      - alert: LegacyPublicIntegrationDown
+        expr: up{job=~"legacy-bridge|apisix"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Bridge or APISIX scrape target {{ $labels.instance }} is down"
+      - alert: LegacyEventInfrastructureDown
+        expr: up{job=~"nats|postgresql"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Event infrastructure target {{ $labels.instance }} is down"
+      - alert: LegacyTelemetryPipelineDown
+        expr: up{job=~"otel-application-metrics|otel-collector-internal"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "OpenTelemetry scrape target {{ $labels.instance }} is down"
+      - alert: LegacyOpenRPAFailures
+        expr: increase(legacy_bridge_openrpa_jobs_total{result=~"failed|timeout|invalid_result"}[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "OpenRPA job failure or timeout for {{ $labels.target }}"
+      - alert: LegacyPlatformCircuitOpen
+        expr: legacy_bridge_platform_circuit_state == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Legacy platform circuit {{ $labels.platform }} is open"
+      - alert: LegacyPlatformRecoveryStalled
+        expr: legacy_bridge_platform_circuit_state == 2
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Legacy platform {{ $labels.platform }} has not completed its recovery probe"

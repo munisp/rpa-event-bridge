@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+
+import httpx
+import pytest
+
+from legacy_bridge.sdk import AsyncLegacyBridgeClient, BridgeAPIError, LegacyBridgeClient
+
+API_KEY = "sdk-test-key"
+
+
+def mock_server(requests: list[httpx.Request]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.headers.get("X-API-Key") != API_KEY:
+            return httpx.Response(401, json={"detail": "Invalid API key"})
+        path = request.url.path
+        if request.method == "GET" and path == "/api/v1/routes":
+            return httpx.Response(200, json={"routes": [{"name": "route-a"}]})
+        if request.method == "GET" and path == "/api/v1/platforms/salesforce/circuit":
+            return httpx.Response(200, json={"platform": "salesforce", "state": "open"})
+        if request.method == "POST" and path == "/api/v1/platforms/salesforce/circuit/reset":
+            return httpx.Response(200, json={"platform": "salesforce", "state": "closed"})
+        if request.method == "POST" and path == "/api/v1/events":
+            return httpx.Response(202, json={"event_id": "event-sdk", "status": "accepted"})
+        if request.method == "GET" and path == "/api/v1/events/event-sdk":
+            return httpx.Response(200, json={"event_id": "event-sdk", "state": "queued"})
+        if request.method == "GET" and path == "/api/v1/event-counts":
+            return httpx.Response(200, json={"event_count": 7, "transition_count": 9})
+        if request.method == "POST" and path == "/api/v1/dead-letters/route-a/event-sdk/replay":
+            return httpx.Response(202, json={"replayed": True})
+        if request.method == "POST" and path == "/api/v1/openrpa/jobs/claim":
+            return httpx.Response(200, json={"job": {"job_id": "job-sdk"}})
+        if request.method == "POST" and path == "/api/v1/openrpa/jobs/job-sdk/complete":
+            return httpx.Response(200, json={"job_id": "job-sdk", "status": "successful"})
+        return httpx.Response(404, json={"detail": "Not found"})
+    return handler
+
+
+def test_synchronous_sdk_covers_integration_contract_and_errors():
+    requests: list[httpx.Request] = []
+    transport = httpx.MockTransport(mock_server(requests))
+    sdk = LegacyBridgeClient("https://bridge.example/", API_KEY)
+    sdk.client.close()
+    sdk.client = httpx.Client(
+        base_url="https://bridge.example", transport=transport, headers={"X-API-Key": API_KEY},
+    )
+    with sdk:
+        assert sdk.list_routes()["routes"][0]["name"] == "route-a"
+        assert sdk.platform_circuit("salesforce")["state"] == "open"
+        assert sdk.reset_platform_circuit("salesforce", actor="operator")["state"] == "closed"
+        occurred_at = datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc)
+        published = sdk.publish_event(
+            "custom_app", "record.changed", "C-1", "2", {"name": "Ada"},
+            event_id="event-sdk", correlation_id="corr-sdk", occurred_at=occurred_at,
+            idempotency_key="request-sdk",
+        )
+        assert published["event_id"] == "event-sdk"
+        assert sdk.event_status("event-sdk")["state"] == "queued"
+        assert sdk.event_counts(
+            platform="salesforce", transition="completed", occurred_after=occurred_at,
+        )["event_count"] == 7
+        assert sdk.replay_dead_letter("route-a", "event-sdk")["replayed"]
+        assert sdk.claim_openrpa_job("robot-a", "salesforce", 60)["job"]["job_id"] == "job-sdk"
+        completed = sdk.complete_openrpa_job(
+            "job-sdk", "robot-a", "successful", target_record_id="SF-1",
+            target_version="3", receipt={"verified": True},
+        )
+        assert completed["status"] == "successful"
+
+    publish = next(request for request in requests if request.url.path == "/api/v1/events")
+    assert publish.headers["Idempotency-Key"] == "request-sdk"
+    body = json.loads(publish.content)
+    assert body["occurred_at"] == "2026-01-02T03:04:00+00:00"
+    assert body["correlation_id"] == "corr-sdk"
+    completion = json.loads(requests[-1].content)
+    assert completion["target_record_id"] == "SF-1"
+    assert completion["target_version"] == "3"
+
+    bad_sdk = LegacyBridgeClient("https://bridge.example", "wrong")
+    bad_sdk.client.close()
+    bad_sdk.client = httpx.Client(
+        base_url="https://bridge.example", transport=transport, headers={"X-API-Key": "wrong"},
+    )
+    with bad_sdk, pytest.raises(BridgeAPIError) as error:
+        bad_sdk.list_routes()
+    assert error.value.status_code == 401
+    assert error.value.detail == "Invalid API key"
+
+
+async def test_asynchronous_sdk_uses_the_same_contract():
+    requests: list[httpx.Request] = []
+    transport = httpx.MockTransport(mock_server(requests))
+    sdk = AsyncLegacyBridgeClient("https://bridge.example", API_KEY)
+    await sdk.client.aclose()
+    sdk.client = httpx.AsyncClient(
+        base_url="https://bridge.example", transport=transport, headers={"X-API-Key": API_KEY},
+    )
+    async with sdk:
+        await sdk.list_routes()
+        await sdk.platform_circuit("salesforce")
+        await sdk.reset_platform_circuit("salesforce")
+        await sdk.publish_event("custom_app", "record.changed", "C-1", "2", {})
+        await sdk.event_status("event-sdk")
+        await sdk.event_counts(platform="salesforce", transition="completed")
+        await sdk.replay_dead_letter("route-a", "event-sdk")
+        await sdk.claim_openrpa_job("robot-a", "salesforce")
+        await sdk.complete_openrpa_job("job-sdk", "robot-a", "successful", target_record_id="SF-1")
+    assert [request.url.path for request in requests] == [
+        "/api/v1/routes", "/api/v1/platforms/salesforce/circuit",
+        "/api/v1/platforms/salesforce/circuit/reset", "/api/v1/events",
+        "/api/v1/events/event-sdk", "/api/v1/event-counts",
+        "/api/v1/dead-letters/route-a/event-sdk/replay",
+        "/api/v1/openrpa/jobs/claim", "/api/v1/openrpa/jobs/job-sdk/complete",
+    ]
+    completion = json.loads(requests[-1].content)
+    assert "target_version" not in completion
+    assert completion["receipt"] == {}
+
+
+def workflow_server(requests: list[httpx.Request]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.headers.get("X-API-Key") != API_KEY:
+            return httpx.Response(401, json={"detail": "Invalid API key"})
+        return httpx.Response(200, json={"path": request.url.path, "status": "ok"})
+    return handler
+
+
+async def exercise_async_workflow_sdk(sdk: AsyncLegacyBridgeClient) -> None:
+    await sdk.list_workflows(platform="salesforce", name="customer_update")
+    await sdk.start_workflow_recording(
+        "salesforce", "customer_update", "tester", 3,
+        target_id_selector="#record-id", target_id_selector_candidates=[".record-id"],
+    )
+    await sdk.get_workflow_recording("session-1")
+    await sdk.add_workflow_step(
+        "session-1", {"action": "fill", "label": "Password", "value": "captured"},
+        sensitive_env="LEGACY_PASSWORD",
+    )
+    await sdk.complete_workflow_recording("session-1")
+    await sdk.import_playwright_workflow(
+        "salesforce", "customer_update", "page.get_by_role('button', name='Save').click()",
+        "tester", sensitive_fields={"password": "LEGACY_PASSWORD"},
+    )
+    await sdk.get_workflow("workflow-1")
+    await sdk.record_workflow_replay("workflow-1", True, "verified")
+    await sdk.replay_workflow("workflow-1", {"event_id": "event-1"}, "SF-1")
+    await sdk.approve_workflow("workflow-1", "approver")
+    await sdk.canary_workflow("workflow-1", "release-manager")
+    await sdk.activate_workflow("workflow-1", "release-manager")
+    await sdk.rollback_workflow("salesforce", "customer_update", "release-manager")
+    await sdk.capabilities()
+    await sdk.preview_setup({"routes": []})
+    await sdk.list_dead_letters(route="route-a", limit=5)
+    await sdk.start_rollout("workflow-1", "release-manager", canary_wait_seconds=60)
+    await sdk.rollout_status("workflow-1")
+    await sdk.replay_dead_letters(route="route-a", limit=5, rate_per_second=2, actor="operator")
+
+
+def test_workflow_and_bulk_replay_synchronous_sdk_contract():
+    requests: list[httpx.Request] = []
+    sdk = LegacyBridgeClient("https://bridge.example", API_KEY)
+    sdk.client.close()
+    sdk.client = httpx.Client(
+        base_url="https://bridge.example", transport=httpx.MockTransport(workflow_server(requests)),
+        headers={"X-API-Key": API_KEY},
+    )
+    with sdk:
+        assert sdk.list_workflows(platform="salesforce")["status"] == "ok"
+        sdk.start_workflow_recording("salesforce", "customer_update", "tester")
+        sdk.get_workflow_recording("session-1")
+        sdk.add_workflow_step("session-1", {"action": "click", "role": "button", "name": "Save"})
+        sdk.complete_workflow_recording("session-1")
+        sdk.import_playwright_workflow("salesforce", "customer_update", "page.goto('https://example.test')", "tester")
+        sdk.get_workflow("workflow-1")
+        sdk.record_workflow_replay("workflow-1", True)
+        sdk.replay_workflow("workflow-1", {"event_id": "event-1"})
+        sdk.approve_workflow("workflow-1", "approver")
+        sdk.canary_workflow("workflow-1")
+        sdk.activate_workflow("workflow-1")
+        sdk.rollback_workflow("salesforce", "customer_update")
+        sdk.capabilities()
+        sdk.preview_setup({"routes": []})
+        sdk.list_dead_letters(route="route-a", limit=5)
+        sdk.start_rollout("workflow-1", "release-manager", canary_wait_seconds=60)
+        sdk.rollout_status("workflow-1")
+        sdk.replay_dead_letters(limit=5, rate_per_second=2)
+    assert requests[-1].url.path == "/api/v1/dead-letters/replay"
+    assert json.loads(requests[-1].content)["rate_per_second"] == 2
+    assert json.loads(requests[1].content)["required_successful_replays"] == 2
+
+
+async def test_workflow_and_bulk_replay_asynchronous_sdk_contract():
+    requests: list[httpx.Request] = []
+    sdk = AsyncLegacyBridgeClient("https://bridge.example", API_KEY)
+    await sdk.client.aclose()
+    sdk.client = httpx.AsyncClient(
+        base_url="https://bridge.example", transport=httpx.MockTransport(workflow_server(requests)),
+        headers={"X-API-Key": API_KEY},
+    )
+    async with sdk:
+        await exercise_async_workflow_sdk(sdk)
+    assert len(requests) == 19
+    step = json.loads(requests[3].content)
+    assert step["sensitive_env"] == "LEGACY_PASSWORD"
+    imported = json.loads(requests[5].content)
+    assert imported["sensitive_fields"] == {"password": "LEGACY_PASSWORD"}
+    assert requests[-1].url.path == "/api/v1/dead-letters/replay"

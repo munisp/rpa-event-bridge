@@ -1,0 +1,32 @@
+# Docker Compose scrape configuration. For Kubernetes, use
+# examples/prometheus-kubernetes.yml instead.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: legacy-bridge
+    static_configs:
+      - targets: [bridge:8080]
+
+  - job_name: nats
+    metrics_path: /metrics
+    static_configs:
+      - targets: [nats:8222]
+
+  - job_name: postgresql
+    static_configs:
+      - targets: [postgres-exporter:9187]
+
+  - job_name: apisix
+    metrics_path: /apisix/prometheus/metrics
+    static_configs:
+      - targets: [apisix:9091]
+
+  - job_name: otel-application-metrics
+    static_configs:
+      - targets: [otel-collector:8889]
+
+  - job_name: otel-collector-internal
+    static_configs:
+      - targets: [otel-collector:8888]

@@ -1,0 +1,431 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+import httpx
+
+
+class BridgeAPIError(RuntimeError):
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(f"Bridge API returned HTTP {status_code}: {detail}")
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _event_body(
+    source: str,
+    event_type: str,
+    record_id: str,
+    version: str,
+    payload: dict[str, Any],
+    event_id: str | None,
+    correlation_id: str | None,
+    occurred_at: datetime | None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "source": source, "event_type": event_type, "record_id": record_id,
+        "version": version, "payload": payload,
+    }
+    if event_id:
+        body["event_id"] = event_id
+    if correlation_id:
+        body["correlation_id"] = correlation_id
+    if occurred_at:
+        body["occurred_at"] = occurred_at.isoformat()
+    return body
+
+
+def _count_params(
+    platform: str | None, route: str | None, transition: str | None,
+    event_type: str | None, occurred_after: datetime | None,
+    occurred_before: datetime | None,
+) -> dict[str, str]:
+    values = {
+        "platform": platform, "route": route, "transition": transition,
+        "event_type": event_type,
+        "occurred_after": occurred_after.isoformat() if occurred_after else None,
+        "occurred_before": occurred_before.isoformat() if occurred_before else None,
+    }
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _detail(response: httpx.Response) -> str:
+    try:
+        return str(response.json().get("detail", response.text))
+    except (ValueError, AttributeError):
+        return response.text
+
+
+class LegacyBridgeClient:
+    """Synchronous Python SDK; suitable for services and OpenIAP Python agents."""
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 30.0):
+        self.client = httpx.Client(
+            base_url=base_url.rstrip("/"), timeout=timeout, headers={"X-API-Key": api_key}
+        )
+
+    def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
+        response = self.client.request(method, path, **kwargs)
+        if response.is_error:
+            raise BridgeAPIError(response.status_code, _detail(response))
+        return response.json()
+
+    def capabilities(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/capabilities")
+
+    def preview_setup(self, config: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/setup/preview", json={"config": config})
+
+    def list_platforms(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/platforms")
+
+    def platform_circuit(self, platform: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/platforms/{platform}/circuit")
+
+    def reset_platform_circuit(self, platform: str, *, actor: str = "") -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/platforms/{platform}/circuit/reset", json={"actor": actor},
+        )
+
+    def list_routes(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/routes")
+
+    def publish_event(
+        self, source: str, event_type: str, record_id: str, version: str,
+        payload: dict[str, Any], *, event_id: str | None = None,
+        correlation_id: str | None = None, occurred_at: datetime | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return self._request(
+            "POST", "/api/v1/events", headers=headers,
+            json=_event_body(source, event_type, record_id, version, payload, event_id, correlation_id, occurred_at),
+        )
+
+    def event_status(self, event_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/events/{event_id}")
+
+    def event_counts(
+        self, *, platform: str | None = None, route: str | None = None,
+        transition: str | None = None, event_type: str | None = None,
+        occurred_after: datetime | None = None, occurred_before: datetime | None = None,
+    ) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/event-counts", params=_count_params(
+            platform, route, transition, event_type, occurred_after, occurred_before,
+        ))
+
+    def list_dead_letters(self, *, route: str | None = None, limit: int = 100) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/dead-letters", params={"route": route, "limit": limit})
+
+    def replay_dead_letter(self, route: str, event_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/dead-letters/{route}/{event_id}/replay")
+
+    def replay_dead_letters(
+        self, *, route: str | None = None, limit: int = 100,
+        rate_per_second: float = 10, actor: str = "",
+    ) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/dead-letters/replay", json={
+            "route": route, "limit": limit, "rate_per_second": rate_per_second, "actor": actor,
+        })
+
+    def claim_openrpa_job(
+        self, robot_id: str, target_system: str, lease_seconds: int = 180
+    ) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/openrpa/jobs/claim", json={
+            "robot_id": robot_id, "target_system": target_system, "lease_seconds": lease_seconds,
+        })
+
+    def complete_openrpa_job(
+        self, job_id: str, robot_id: str, status: str, *,
+        target_record_id: str | None = None, target_version: str | None = None,
+        receipt: dict[str, Any] | None = None, error: str = "",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "robot_id": robot_id, "status": status, "receipt": receipt or {}, "error": error,
+        }
+        if target_record_id:
+            body["target_record_id"] = target_record_id
+        if target_version:
+            body["target_version"] = target_version
+        return self._request("POST", f"/api/v1/openrpa/jobs/{job_id}/complete", json=body)
+
+    def list_workflows(
+        self, *, platform: str | None = None, name: str | None = None,
+    ) -> dict[str, Any]:
+        params = {key: value for key, value in {"platform": platform, "name": name}.items() if value}
+        return self._request("GET", "/api/v1/workflows", params=params)
+
+    def start_workflow_recording(
+        self, platform: str, name: str, created_by: str,
+        required_successful_replays: int = 2, **target_identifiers: Any,
+    ) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/workflow-recordings", json={
+            "platform": platform, "name": name, "created_by": created_by,
+            "required_successful_replays": required_successful_replays, **target_identifiers,
+        })
+
+    def get_workflow_recording(self, session_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/workflow-recordings/{session_id}")
+
+    def add_workflow_step(
+        self, session_id: str, step: dict[str, Any], *, verification: bool = False,
+        sensitive_env: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/workflow-recordings/{session_id}/steps", json={
+            "step": step, "verification": verification, "sensitive_env": sensitive_env,
+        })
+
+    def complete_workflow_recording(self, session_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/workflow-recordings/{session_id}/complete")
+
+    def import_playwright_workflow(
+        self, platform: str, name: str, source: str, created_by: str,
+        required_successful_replays: int = 2,
+        sensitive_fields: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/workflows/import/playwright", json={
+            "platform": platform, "name": name, "source": source, "created_by": created_by,
+            "required_successful_replays": required_successful_replays,
+            "sensitive_fields": sensitive_fields or {},
+        })
+
+    def get_workflow(self, workflow_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/workflows/{workflow_id}")
+
+    def record_workflow_replay(
+        self, workflow_id: str, successful: bool, detail: str = "",
+    ) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/workflows/{workflow_id}/replay-evidence", json={
+            "successful": successful, "detail": detail,
+        })
+
+    def replay_workflow(
+        self, workflow_id: str, event: dict[str, Any], mapped_record_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/workflows/{workflow_id}/replay", json={
+            "event": event, "mapped_record_id": mapped_record_id,
+        })
+
+    def approve_workflow(self, workflow_id: str, actor: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/workflows/{workflow_id}/approve", json={"actor": actor})
+
+    def canary_workflow(self, workflow_id: str, actor: str = "") -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/workflows/{workflow_id}/canary", json={"actor": actor})
+
+    def activate_workflow(self, workflow_id: str, actor: str = "") -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/workflows/{workflow_id}/activate", json={"actor": actor})
+
+    def rollback_workflow(self, platform: str, name: str, actor: str = "") -> dict[str, Any]:
+        return self._request(
+            "POST", f"/api/v1/workflows/rollback/{platform}/{name}", json={"actor": actor},
+        )
+
+    def start_rollout(
+        self, workflow_id: str, actor: str, *, canary_wait_seconds: int = 900,
+        approval_timeout_seconds: int = 604800,
+    ) -> dict[str, Any]:
+        return self._request("POST", "/api/v1/orchestrations/rollouts", json={
+            "workflow_id": workflow_id, "actor": actor,
+            "canary_wait_seconds": canary_wait_seconds,
+            "approval_timeout_seconds": approval_timeout_seconds,
+        })
+
+    def rollout_status(self, workflow_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/orchestrations/rollouts/{workflow_id}")
+
+    def close(self) -> None:
+        self.client.close()
+
+    def __enter__(self) -> LegacyBridgeClient:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+class AsyncLegacyBridgeClient:
+    """Async Python SDK with the same API surface as LegacyBridgeClient."""
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 30.0):
+        self.client = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"), timeout=timeout, headers={"X-API-Key": api_key}
+        )
+
+    async def _request(self, method: str, path: str, **kwargs) -> dict[str, Any]:
+        response = await self.client.request(method, path, **kwargs)
+        if response.is_error:
+            raise BridgeAPIError(response.status_code, _detail(response))
+        return response.json()
+
+    async def capabilities(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/v1/capabilities")
+
+    async def preview_setup(self, config: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/setup/preview", json={"config": config})
+
+    async def list_platforms(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/v1/platforms")
+
+    async def platform_circuit(self, platform: str) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/platforms/{platform}/circuit")
+
+    async def reset_platform_circuit(self, platform: str, *, actor: str = "") -> dict[str, Any]:
+        return await self._request(
+            "POST", f"/api/v1/platforms/{platform}/circuit/reset", json={"actor": actor},
+        )
+
+    async def list_routes(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/v1/routes")
+
+    async def publish_event(
+        self, source: str, event_type: str, record_id: str, version: str,
+        payload: dict[str, Any], *, event_id: str | None = None,
+        correlation_id: str | None = None, occurred_at: datetime | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
+        return await self._request(
+            "POST", "/api/v1/events", headers=headers,
+            json=_event_body(source, event_type, record_id, version, payload, event_id, correlation_id, occurred_at),
+        )
+
+    async def event_status(self, event_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/events/{event_id}")
+
+    async def event_counts(
+        self, *, platform: str | None = None, route: str | None = None,
+        transition: str | None = None, event_type: str | None = None,
+        occurred_after: datetime | None = None, occurred_before: datetime | None = None,
+    ) -> dict[str, Any]:
+        return await self._request("GET", "/api/v1/event-counts", params=_count_params(
+            platform, route, transition, event_type, occurred_after, occurred_before,
+        ))
+
+    async def list_dead_letters(self, *, route: str | None = None, limit: int = 100) -> dict[str, Any]:
+        return await self._request("GET", "/api/v1/dead-letters", params={"route": route, "limit": limit})
+
+    async def replay_dead_letter(self, route: str, event_id: str) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/dead-letters/{route}/{event_id}/replay")
+
+    async def replay_dead_letters(
+        self, *, route: str | None = None, limit: int = 100,
+        rate_per_second: float = 10, actor: str = "",
+    ) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/dead-letters/replay", json={
+            "route": route, "limit": limit, "rate_per_second": rate_per_second, "actor": actor,
+        })
+
+    async def claim_openrpa_job(
+        self, robot_id: str, target_system: str, lease_seconds: int = 180
+    ) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/openrpa/jobs/claim", json={
+            "robot_id": robot_id, "target_system": target_system, "lease_seconds": lease_seconds,
+        })
+
+    async def complete_openrpa_job(
+        self, job_id: str, robot_id: str, status: str, *,
+        target_record_id: str | None = None, target_version: str | None = None,
+        receipt: dict[str, Any] | None = None, error: str = "",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "robot_id": robot_id, "status": status, "receipt": receipt or {}, "error": error,
+        }
+        if target_record_id:
+            body["target_record_id"] = target_record_id
+        if target_version:
+            body["target_version"] = target_version
+        return await self._request("POST", f"/api/v1/openrpa/jobs/{job_id}/complete", json=body)
+
+    async def list_workflows(
+        self, *, platform: str | None = None, name: str | None = None,
+    ) -> dict[str, Any]:
+        params = {key: value for key, value in {"platform": platform, "name": name}.items() if value}
+        return await self._request("GET", "/api/v1/workflows", params=params)
+
+    async def start_workflow_recording(
+        self, platform: str, name: str, created_by: str,
+        required_successful_replays: int = 2, **target_identifiers: Any,
+    ) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/workflow-recordings", json={
+            "platform": platform, "name": name, "created_by": created_by,
+            "required_successful_replays": required_successful_replays, **target_identifiers,
+        })
+
+    async def get_workflow_recording(self, session_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/workflow-recordings/{session_id}")
+
+    async def add_workflow_step(
+        self, session_id: str, step: dict[str, Any], *, verification: bool = False,
+        sensitive_env: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/workflow-recordings/{session_id}/steps", json={
+            "step": step, "verification": verification, "sensitive_env": sensitive_env,
+        })
+
+    async def complete_workflow_recording(self, session_id: str) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/workflow-recordings/{session_id}/complete")
+
+    async def import_playwright_workflow(
+        self, platform: str, name: str, source: str, created_by: str,
+        required_successful_replays: int = 2,
+        sensitive_fields: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/workflows/import/playwright", json={
+            "platform": platform, "name": name, "source": source, "created_by": created_by,
+            "required_successful_replays": required_successful_replays,
+            "sensitive_fields": sensitive_fields or {},
+        })
+
+    async def get_workflow(self, workflow_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/workflows/{workflow_id}")
+
+    async def record_workflow_replay(
+        self, workflow_id: str, successful: bool, detail: str = "",
+    ) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/workflows/{workflow_id}/replay-evidence", json={
+            "successful": successful, "detail": detail,
+        })
+
+    async def replay_workflow(
+        self, workflow_id: str, event: dict[str, Any], mapped_record_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/workflows/{workflow_id}/replay", json={
+            "event": event, "mapped_record_id": mapped_record_id,
+        })
+
+    async def approve_workflow(self, workflow_id: str, actor: str) -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/workflows/{workflow_id}/approve", json={"actor": actor})
+
+    async def canary_workflow(self, workflow_id: str, actor: str = "") -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/workflows/{workflow_id}/canary", json={"actor": actor})
+
+    async def activate_workflow(self, workflow_id: str, actor: str = "") -> dict[str, Any]:
+        return await self._request("POST", f"/api/v1/workflows/{workflow_id}/activate", json={"actor": actor})
+
+    async def rollback_workflow(self, platform: str, name: str, actor: str = "") -> dict[str, Any]:
+        return await self._request(
+            "POST", f"/api/v1/workflows/rollback/{platform}/{name}", json={"actor": actor},
+        )
+
+    async def start_rollout(
+        self, workflow_id: str, actor: str, *, canary_wait_seconds: int = 900,
+        approval_timeout_seconds: int = 604800,
+    ) -> dict[str, Any]:
+        return await self._request("POST", "/api/v1/orchestrations/rollouts", json={
+            "workflow_id": workflow_id, "actor": actor,
+            "canary_wait_seconds": canary_wait_seconds,
+            "approval_timeout_seconds": approval_timeout_seconds,
+        })
+
+    async def rollout_status(self, workflow_id: str) -> dict[str, Any]:
+        return await self._request("GET", f"/api/v1/orchestrations/rollouts/{workflow_id}")
+
+    async def close(self) -> None:
+        await self.client.aclose()
+
+    async def __aenter__(self) -> AsyncLegacyBridgeClient:
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        await self.close()

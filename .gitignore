@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+artifacts/*
+!artifacts/.gitkeep
+config/production.yaml
+*.egg-info/
+build/
+dist/
+
+# Frontend and local verification
+pwa/node_modules/
+pwa/dist/
+pwa/dev-dist/
+*.tsbuildinfo
+.design/

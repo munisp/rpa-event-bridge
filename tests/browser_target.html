@@ -1,0 +1,11 @@
+<!doctype html>
+<html><body>
+<label>Name <input id="name"></label>
+<label>Status <input id="status"></label>
+<button id="save" onclick="
+  const result = 'Saved C-1:' + document.querySelector('#name').value + ':' + document.querySelector('#status').value;
+  document.querySelector('#result').textContent = result;
+">Save</button>
+<div id="result"></div>
+<div id="record-id" data-value="003999" hidden>003999</div>
+</body></html>

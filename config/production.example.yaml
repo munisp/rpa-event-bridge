@@ -1,0 +1,309 @@
+# Copy to production.yaml and replace every selector/workflow with a tested one.
+# Validate before deployment: legacy-bridge validate --config config/production.yaml
+bus:
+  mode: nats
+  url: ${NATS_URL}
+  stream: LEGACY_BRIDGE
+  subject_prefix: legacy.bridge
+  replicas: 3
+store:
+  mode: postgres
+  dsn: ${BRIDGE_DATABASE_URL}
+api:
+  enabled: true
+  host: 0.0.0.0
+  port: 8081
+  api_key_env: BRIDGE_API_KEY
+  max_request_bytes: 1048576
+  docs_enabled: true
+  # Prefer the isolated workflow-replay CLI; enable only in a controlled replay environment.
+  allow_workflow_replay: false
+telemetry:
+  enabled: true
+  service_name: legacy-event-bridge
+  environment: production
+  otlp_endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT}
+  sample_ratio: 1.0
+  export_logs: true
+availability:
+  enabled: true
+  host: 0.0.0.0
+  port: 8080
+  heartbeat_interval_seconds: 5
+  listener_stale_after_seconds: 45
+  # Add only routes whose target operation writes a dedicated non-revenue canary record.
+  synthetic_routes: []
+  synthetic_interval_seconds: 60
+  synthetic_timeout_seconds: 45
+processing:
+  max_attempts: 5
+  retry_base_seconds: 2
+  retry_max_seconds: 60
+  poll_interval_seconds: 10
+  claim_lease_seconds: 180
+  echo_suppression_minutes: 15
+
+# Add one entry per legacy platform. Identifiers become API/database/NATS values.
+# Existing v2.x configurations infer these entries from sources and targets.
+temporal:
+  enabled: false
+  address: temporal:7233
+  namespace: default
+  task_queue: legacy-bridge-governance
+
+platforms:
+  custom_app:
+    display_name: Custom application
+    owner: application-operations
+    worker_pool: custom-workers
+    max_concurrency: 3
+    circuit_breaker:
+      enabled: true
+      failure_threshold: 5
+      recovery_timeout_seconds: 60
+  salesforce:
+    display_name: Salesforce
+    owner: crm-operations
+    worker_pool: salesforce-workers
+    max_concurrency: 2
+    circuit_breaker:
+      enabled: true
+      failure_threshold: 5
+      recovery_timeout_seconds: 60
+    metadata:
+      environment: production
+
+routes:
+  - name: custom_customer_to_salesforce
+    event_type: customer.changed
+    source: custom_app
+    target: salesforce
+    operation: upsert_customer
+    fields: [name, status, email]
+  - name: salesforce_customer_to_custom
+    event_type: customer.changed
+    source: salesforce
+    target: custom_app
+    operation: upsert_customer
+    fields: [name, status, email]
+  - name: custom_document_analysis_to_salesforce
+    event_type: document.analyzed
+    source: custom_app
+    target: salesforce
+    operation: update_document_analysis
+    fields: [document_id, sha256, page_count, engines, fields, summary, confidence, review_required, text_preview, result_path]
+
+sources:
+  # Preferred: the custom application inserts outbox rows in the same database
+  # transaction as each business update. See examples/outbox.sql.
+  custom_app:
+    mode: outbox
+    dsn_env: CUSTOM_APP_DATABASE_URL
+    table: integration_outbox
+    limit: 100
+
+  # UI polling creates synthetic change events. This view must expose a stable
+  # Salesforce record ID and LastModifiedDate (or another monotonic version).
+  salesforce:
+    mode: playwright
+    browser:
+      headless: true
+      storage_state: artifacts/salesforce-state.json
+      screenshot_dir: artifacts
+      timeout_ms: 45000
+      authentication:
+        check_url: "${SALESFORCE_BASE_URL}/lightning/page/home"
+        authenticated_selector: "one-app-navigator"
+        check_timeout_ms: 15000
+        # MFA/CAPTCHA challenges require an approved attended recovery process.
+        login_steps:
+          - action: goto
+            url: "${SALESFORCE_BASE_URL}/login"
+          - action: fill
+            selector: "#username"
+            value: "{{ env.SALESFORCE_USERNAME }}"
+          - action: fill
+            selector: "#password"
+            value: "{{ env.SALESFORCE_PASSWORD }}"
+          - action: click
+            selector: "#Login"
+          - action: wait_for_selector
+            selector: "one-app-navigator"
+    poll:
+      url: "${SALESFORCE_BASE_URL}/lightning/o/Contact/list"
+      row_selector: "tr[data-row-key-value]"
+      record_id_attribute: data-row-key-value
+      version_selector: ".last-modified-date"
+      event_type: customer.changed
+      limit: 100
+      fields:
+        name: ".contact-name"
+        status: ".contact-status"
+        email: ".contact-email"
+      before:
+        - action: wait_for_selector
+          selector: body
+
+targets:
+  custom_app:
+    mode: playwright
+    browser:
+      headless: true
+      storage_state: artifacts/custom-app-state.json
+      screenshot_dir: artifacts
+      timeout_ms: 45000
+      authentication:
+        check_url: "${CUSTOM_APP_BASE_URL}/dashboard"
+        authenticated_selector: "[data-testid=authenticated-user]"
+        login_steps:
+          - action: goto
+            url: "${CUSTOM_APP_BASE_URL}/login"
+          - action: fill
+            selector: "#username"
+            value: "{{ env.CUSTOM_APP_USERNAME }}"
+          - action: fill
+            selector: "#password"
+            value: "{{ env.CUSTOM_APP_PASSWORD }}"
+          - action: click
+            selector: "button[type=submit]"
+          - action: wait_for_selector
+            selector: "[data-testid=authenticated-user]"
+    operations:
+      upsert_customer:
+        # mapped_record_id is populated after the first successful synchronization.
+        target_record_id: "{{ mapped_record_id or event.source_record_id }}"
+        steps:
+          - action: goto
+            url: "${CUSTOM_APP_BASE_URL}/customers/{{ mapped_record_id or event.source_record_id }}/edit"
+          - action: fill
+            selector: "#name"
+            value: "{{ payload.name }}"
+          - action: fill
+            selector: "#status"
+            value: "{{ payload.status }}"
+          - action: fill
+            selector: "#email"
+            value: "{{ payload.email }}"
+          - action: click
+            selector: "#save"
+        verify:
+          - action: assert_text
+            selector: "#confirmation"
+            value: "Saved"
+
+  salesforce:
+    mode: playwright
+    browser:
+      headless: true
+      storage_state: artifacts/salesforce-state.json
+      screenshot_dir: artifacts
+      timeout_ms: 45000
+      authentication:
+        check_url: "${SALESFORCE_BASE_URL}/lightning/page/home"
+        authenticated_selector: "one-app-navigator"
+        check_timeout_ms: 15000
+        login_steps:
+          - action: goto
+            url: "${SALESFORCE_BASE_URL}/login"
+          - action: fill
+            selector: "#username"
+            value: "{{ env.SALESFORCE_USERNAME }}"
+          - action: fill
+            selector: "#password"
+            value: "{{ env.SALESFORCE_PASSWORD }}"
+          - action: click
+            selector: "#Login"
+          - action: wait_for_selector
+            selector: "one-app-navigator"
+    before:
+      - action: goto
+        url: "${SALESFORCE_BASE_URL}/lightning/page/home"
+      - action: wait_for_selector
+        selector: body
+    operations:
+      upsert_customer:
+        target_record_id: "{{ mapped_record_id or event.source_record_id }}"
+        # For a create workflow, capture the new Salesforce ID from the final URL:
+        target_id_from_url_regex: "/Contact/([a-zA-Z0-9]{15,18})"
+        steps:
+          - action: goto
+            url: "${SALESFORCE_BASE_URL}/lightning/r/Contact/{{ mapped_record_id or event.source_record_id }}/edit"
+          - action: fill
+            selector: "input[name=Name]"
+            value: "{{ payload.name }}"
+          - action: fill
+            selector: "input[name=Email]"
+            value: "{{ payload.email }}"
+          - action: click
+            selector: "button[name=SaveEdit]"
+        verify:
+          - action: assert_text
+            selector: "records-form"
+            value: "{{ payload.email }}"
+
+      update_document_analysis:
+        target_record_id: "{{ mapped_record_id or event.source_record_id }}"
+        steps:
+          - action: goto
+            url: "${SALESFORCE_BASE_URL}/lightning/r/Contact/{{ mapped_record_id or event.source_record_id }}/edit"
+          - action: fill
+            selector: "textarea[name=Description]"
+            value: "Document {{ payload.document_id }}: {{ payload.summary }} Review required: {{ payload.review_required }}"
+          - action: click
+            selector: "button[name=SaveEdit]"
+        verify:
+          - action: assert_text
+            selector: "records-form"
+            value: "{{ payload.document_id }}"
+
+# Heavy processing runs only when --workload documents or all is selected.
+documents:
+  enabled: true
+  triggers:
+    - source: custom_app
+      event_type: document.uploaded
+      result_event_type: document.analyzed
+  input_dir: artifacts/documents/input
+  output_dir: artifacts/documents/results
+  max_file_bytes: 52428800
+  max_pages: 200
+  min_text_chars: 200
+  low_confidence_threshold: 0.85
+  max_event_text_chars: 12000
+  docling:
+    enabled: true
+  paddleocr:
+    enabled: true
+    language: en
+    device: cpu
+  vlm:
+    mode: fallback
+    base_url: ${VLM_BASE_URL}
+    model: ${VLM_MODEL}
+    api_key_env: VLM_API_KEY
+    timeout_seconds: 120
+    max_images: 2
+  sources:
+    custom_app:
+      base_url: ${CUSTOM_APP_BASE_URL}
+      allowed_hosts: ["${CUSTOM_APP_HOST}"]
+      allow_http: false
+      browser:
+        headless: true
+        storage_state: artifacts/browser/custom-app-document-state.json
+        authentication:
+          check_url: "${CUSTOM_APP_BASE_URL}/dashboard"
+          authenticated_selector: "[data-testid=authenticated-user]"
+          login_steps:
+            - action: goto
+              url: "${CUSTOM_APP_BASE_URL}/login"
+            - action: fill
+              selector: "#username"
+              value: "{{ env.CUSTOM_APP_USERNAME }}"
+            - action: fill
+              selector: "#password"
+              value: "{{ env.CUSTOM_APP_PASSWORD }}"
+            - action: click
+              selector: "button[type=submit]"
+            - action: wait_for_selector
+              selector: "[data-testid=authenticated-user]"
