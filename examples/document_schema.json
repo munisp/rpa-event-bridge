@@ -1,0 +1,58 @@
+{
+  "schema_id": "invoice-canonical",
+  "name": "Canonical invoice",
+  "document_type": "invoice",
+  "fields": [
+    {
+      "name": "invoice_number",
+      "aliases": ["invoice no", "bill number"],
+      "data_type": "string",
+      "required": true
+    },
+    {
+      "name": "invoice_date",
+      "aliases": ["date of issue"],
+      "data_type": "date",
+      "required": true
+    },
+    {
+      "name": "due_date",
+      "aliases": ["payment due", "due"],
+      "data_type": "date",
+      "required": false
+    },
+    {
+      "name": "subtotal",
+      "aliases": ["net amount"],
+      "data_type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    {
+      "name": "tax",
+      "aliases": ["vat", "tax amount"],
+      "data_type": "number",
+      "required": true,
+      "minimum": 0
+    },
+    {
+      "name": "total",
+      "aliases": ["amount payable", "grand total", "balance due"],
+      "data_type": "number",
+      "required": true,
+      "minimum": 0
+    }
+  ],
+  "cross_field_rules": [
+    {
+      "kind": "date_order",
+      "fields": ["invoice_date", "due_date"]
+    },
+    {
+      "kind": "sum_equals",
+      "fields": ["subtotal", "tax"],
+      "target": "total",
+      "tolerance": 0.01
+    }
+  ]
+}

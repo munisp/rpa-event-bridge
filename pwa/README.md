@@ -1,6 +1,6 @@
 # Bridge Control PWA
 
-Installable setup, governance, and operations console for Legacy Event Bridge 3.0.
+Installable setup, governance, and operations console for Legacy Event Bridge 3.1.
 
 ## Run against an API
 
@@ -42,7 +42,9 @@ The build includes a manifest, maskable icons, standalone launch, and an auto-up
 - Reconciliation and source-wins, target-wins, merge, or ignore conflict resolution.
 - Managed browser sessions, execution-time secret references, quarantine, recovery, and revocation.
 - Reviewed configuration promotion with approval separation, immutable artifacts, and optional Git commits.
-- Low-confidence document correction and approval before publication.
+- Complete document-intelligence intake for PDF, DOCX, and DOC files or existing repository references, with durable job status, attempts, exact policy versions, errors, and held-review navigation.
+- Evidence-based document review with secure authenticated original/preview access, affected-field-only corrections, validation findings, source labels, pages, methods, excerpts, confidence, and bounding boxes. Review-required results are not published before approval.
+- Canonical document-schema and client-mapping-profile governance with JSON draft editors, immutable versions, separate activation, creator/approver separation, and correction-created alias drafts that never activate automatically.
 - Desktop, virtual-application, mainframe, packaged-application, OpenRPA, UiPath, and Automation Anywhere adapter operations.
 
 Setup export and draft revisions do not mutate or activate running configuration. Review generated selectors, provide environment-based secrets, apply migrations, obtain the required approvals, and promote through the normal deployment process. MFA/CAPTCHA recovery is attended; the console never attempts to bypass either control.

@@ -37,7 +37,8 @@ export interface ControlData {
   rules: ControlRecord[]; deliveries: ControlRecord[]; events: LiveEvent[]
   connectors: ControlRecord[]; templates: ControlRecord[]; runs: ControlRecord[]
   findings: ControlRecord[]; sessions: ControlRecord[]; changes: ControlRecord[]
-  documents: ControlRecord[]; selectors: ControlRecord[]
+  documents: ControlRecord[]; documentJobs: ControlRecord[]; documentSchemas: ControlRecord[]
+  documentProfiles: ControlRecord[]; selectors: ControlRecord[]
   errors: string[]
 }
 
@@ -126,7 +127,8 @@ export class BridgeClient {
       ['tasks', '/tasks'], ['rules', '/notifications/rules'], ['deliveries', '/notifications/deliveries'],
       ['events', '/events?limit=100'], ['connectors', '/connectors'], ['templates', '/templates'],
       ['runs', '/reconciliation/runs'], ['findings', '/reconciliation/findings'], ['sessions', '/sessions'],
-      ['changes', '/changes'], ['documents', '/documents'], ['selectors', '/selectors'],
+      ['changes', '/changes'], ['documents', '/documents'], ['documentJobs', '/documents/jobs'],
+      ['documentSchemas', '/documents/schemas'], ['documentProfiles', '/documents/profiles'], ['selectors', '/selectors'],
     ]
     const settled = await Promise.allSettled(queries.map(([, path]) => this.control<ControlRecord>(path)))
     const result: ControlRecord = { errors: [] }
@@ -140,6 +142,20 @@ export class BridgeClient {
       }
     })
     return result as ControlData
+  }
+
+  async documentContent(reviewId: string, preview = false): Promise<{ blob: Blob; filename: string; mediaType: string }> {
+    const response = await fetch(`${this.baseUrl}/api/v1/control/documents/${encodeURIComponent(reviewId)}/content?preview=${preview}`, {
+      headers: this.headers(false), credentials: 'include', cache: 'no-store',
+    })
+    if (!response.ok) {
+      const type = response.headers.get('content-type') || ''
+      const payload = type.includes('json') ? await response.json() : { detail: await response.text() }
+      throw new Error(`${response.status}: ${payload.detail || 'Document content unavailable'}`)
+    }
+    const disposition = response.headers.get('content-disposition') || ''
+    const filename = disposition.match(/filename\*?=(?:UTF-8''|\")?([^\";]+)/i)?.[1] || `document-${reviewId}`
+    return { blob: await response.blob(), filename: decodeURIComponent(filename), mediaType: response.headers.get('content-type') || 'application/octet-stream' }
   }
 
   async streamEvents(after: number, onEvent: (event: LiveEvent) => void, signal: AbortSignal) {
@@ -173,7 +189,7 @@ export const demoData: BridgeData = {
   routes: [{ name: 'customer-to-salesforce', event_type: 'customer.changed', source: 'custom_app', target: 'salesforce', operation: 'upsert', fields: ['name', 'email', 'status'] }, { name: 'status-to-custom-app', event_type: 'account.changed', source: 'salesforce', target: 'custom_app', operation: 'upsert', fields: ['status', 'owner'] }],
   workflows: [{ workflow_id: 'workflow-custom-app-upsert', platform: 'salesforce', name: 'account-upsert', version: 4, status: 'active', created_by: 'integration-dev', approved_by: 'release-owner', steps: [{ action: 'fill', selector: '#name', value: '{{ event.payload.name }}' }], verify: [{ action: 'assert_text', selector: '[data-save-state]', text: 'Saved' }], successful_replays: 3, required_successful_replays: 2, replay_failures: 0, updated_at: new Date().toISOString() }],
   deadLetters: [{ route: 'customer-to-salesforce', event_id: '01d4b28e-demo-4e13-a9a2-event', error: 'Save confirmation was not observed; automatic retries exhausted.', payload: { source_record_id: 'CUS-1042', source_version: '18' }, created_at: new Date().toISOString() }],
-  capabilities: { version: '3.0.0-demo', workflow_replay: true, console: true, temporal: { enabled: false }, oidc: true, notifications: true, promotion: true, capture_modes: ['playwright', 'outbox', 'database', 'cdc', 'file'], robot_modes: ['openrpa', 'uipath', 'automation_anywhere', 'desktop', 'mainframe'] },
+  capabilities: { version: '3.1.0-demo', workflow_replay: true, console: true, temporal: { enabled: false }, oidc: true, notifications: true, promotion: true, capture_modes: ['playwright', 'outbox', 'database', 'cdc', 'file'], robot_modes: ['openrpa', 'uipath', 'automation_anywhere', 'desktop', 'mainframe'] },
   counts: { event_count: 2214, transition_count: 8856 },
 }
 
@@ -189,13 +205,22 @@ export function demoControl(routes: Route[] = demoData.routes): ControlData {
     rules: [{ rule_id: 'critical-webhook', name: 'Critical operations', enabled: true, channel: 'webhook', destination: 'https://ops.example.test/bridge', severity: 'critical', event_patterns: ['*.dead_letter'], dedup_minutes: 15 }],
     deliveries: [{ delivery_id: 'delivery-demo', rule_id: 'critical-webhook', event_type: 'event.dead_letter', status: 'sent', attempts: 1, created_at: new Date().toISOString() }],
     events: [{ sequence: 42, event_type: 'event.applied', platform: 'salesforce', route: 'customer-to-salesforce', reference_id: 'CUS-1041', detail: 'Verified target write', occurred_at: new Date().toISOString() }],
-    connectors: [{ connector_id: 'playwright-official', name: 'Playwright browser connector', version: '3.0.0', api_version: 'v1', kind: 'bidirectional', modes: ['playwright'], capabilities: ['record', 'replay', 'semantic-locators'], isolation: 'process', enabled: true }],
+    connectors: [{ connector_id: 'playwright-official', name: 'Playwright browser connector', version: '3.1.0', api_version: 'v1', kind: 'bidirectional', modes: ['playwright'], capabilities: ['record', 'replay', 'semantic-locators'], isolation: 'process', enabled: true }],
     templates: [{ template_id: 'bidirectional-upsert', name: 'Bidirectional verified upsert', category: 'route', version: '1.0.0', description: 'Two routes with mappings and post-write verification.', approved: true }],
     runs: [{ run_id: 'recon-demo', route: 'customer-to-salesforce', status: 'completed', scanned: 1284, findings: 1, created_at: new Date().toISOString() }],
     findings: [{ finding_id: 'finding-demo', run_id: 'recon-demo', route: 'customer-to-salesforce', source_record_id: 'CUS-1042', kind: 'field_mismatch', status: 'open', source: { status: 'Active' }, target: { status: 'Pending' } }],
     sessions: [{ session_id: 'session-salesforce', platform: 'salesforce', worker_pool: 'browser-b', provider: 'vault', credential_reference: 'legacy/salesforce', state: 'expired', generation: 3, updated_at: new Date().toISOString() }],
     changes: [{ change_id: 'change-demo', title: 'Tighten Salesforce retry policy', environment: 'staging', status: 'validated', created_by: 'integration-dev', configuration: { processing: { max_attempts: 6 } }, sha256: '0c8f…demo', diff: 'max_attempts: 5 → 6', created_at: new Date().toISOString() }],
-    documents: [{ review_id: 'document-demo', document_id: 'invoice-1042', source: 'custom_app', status: 'corrected', confidence: .71, page_count: 2, engines: ['docling', 'paddleocr'], fields: { invoice_number: 'INV-1042' }, corrected_fields: { total: '1840.00' }, provenance: { total: { page: 2 } }, created_at: new Date().toISOString() }],
+    documents: [{ review_id: 'document-demo', document_id: 'invoice-1042', event_id: 'document-event-demo', source: 'custom_app', source_record_id: 'CUS-1042', client_id: 'acme', document_type: 'invoice', schema_id: 'invoice-canonical', schema_version: 2, profile_id: 'acme-invoice', profile_version: 1, document_ref: 'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3a8f3f9c857f18e04e5c6d7e8f9', source_format: 'pdf', status: 'pending', confidence: .71, page_count: 2, engines: ['docling', 'paddleocr'], fields: { invoice_number: 'INV-1042', invoice_date: '2026-11-30', subtotal: 1600, tax: 80, total: 1840 }, corrected_fields: {}, review_fields: ['total', 'invoice_date'], field_evidence: {
+      invoice_number: { value: 'INV-1042', raw_value: 'INV-1042', confidence: .98, status: 'valid', evidence: { source_label: 'Invoice No.', page: 1, method: 'native_text', excerpt: 'Invoice No. INV-1042', bounding_box: [412, 82, 548, 101] } },
+      invoice_date: { value: '2026-11-30', raw_value: '30 Nov 2026', confidence: .64, status: 'valid', evidence: { source_label: 'Date of issue', page: 1, method: 'paddleocr', excerpt: 'Date of issue 30 Nov 2026', bounding_box: [408, 108, 556, 127] } },
+      subtotal: { value: 1600, raw_value: '$1,600.00', confidence: .96, status: 'valid', evidence: { source_label: 'Net amount', page: 2, method: 'native_text', excerpt: 'Net amount $1,600.00' } },
+      tax: { value: 80, raw_value: '$80.00', confidence: .94, status: 'valid', evidence: { source_label: 'VAT', page: 2, method: 'native_text', excerpt: 'VAT $80.00' } },
+      total: { value: 1840, raw_value: '$1,840.00', confidence: .71, status: 'invalid', evidence: { source_label: 'Amount payable', page: 2, method: 'vlm', excerpt: 'Amount payable $1,840.00', bounding_box: [390, 622, 557, 648] } },
+    }, validation_issues: [{ field: 'total', code: 'SUM_MISMATCH', message: 'Expected 1680 from subtotal, tax but extracted 1840', severity: 'error' }, { field: 'invoice_date', code: 'LOW_CONFIDENCE', message: 'Field confidence is below the client review threshold', severity: 'warning' }], unmapped_labels: ['Customer reference'], alias_suggestions: {}, provenance: { total: { page: 2, source_label: 'Amount payable' } }, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }],
+    documentJobs: [{ job_id: 'job-demo-review', event_id: 'document-event-demo', document_id: 'invoice-1042', document_ref: 'a94a8fe5…', client_id: 'acme', document_type: 'invoice', schema_id: 'invoice-canonical', profile_id: 'acme-invoice', source: 'custom_app', source_record_id: 'CUS-1042', status: 'review_required', attempts: 1, review_id: 'document-demo', created_at: new Date(Date.now() - 180000).toISOString(), updated_at: new Date().toISOString() }, { job_id: 'job-demo-complete', event_id: 'document-event-complete', document_id: 'invoice-1039', client_id: 'northwind', document_type: 'invoice', schema_id: 'invoice-canonical', profile_id: 'acme-invoice', source: 'salesforce', source_record_id: 'CUS-1039', status: 'completed', attempts: 1, result_event_id: 'result-event-demo', created_at: new Date(Date.now() - 7200000).toISOString(), updated_at: new Date(Date.now() - 7100000).toISOString(), completed_at: new Date(Date.now() - 7100000).toISOString() }],
+    documentSchemas: [{ schema_id: 'invoice-canonical', name: 'Canonical invoice', document_type: 'invoice', version: 2, status: 'active', created_by: 'integration-dev', approved_by: 'release-owner', created_at: new Date(Date.now() - 86400000).toISOString(), fields: [{ name: 'invoice_number', aliases: ['invoice no', 'bill number'], data_type: 'string', required: true }, { name: 'invoice_date', aliases: ['date of issue'], data_type: 'date', required: true }, { name: 'subtotal', aliases: ['net amount'], data_type: 'number', required: true, minimum: 0 }, { name: 'tax', aliases: ['vat', 'tax amount'], data_type: 'number', required: true, minimum: 0 }, { name: 'total', aliases: ['amount payable', 'grand total'], data_type: 'number', required: true, minimum: 0 }], cross_field_rules: [{ kind: 'sum_equals', fields: ['subtotal', 'tax'], target: 'total', tolerance: .01 }] }, { schema_id: 'invoice-canonical', name: 'Canonical invoice', document_type: 'invoice', version: 3, status: 'draft', created_by: 'integration-dev', approved_by: '', created_at: new Date().toISOString(), fields: [{ name: 'purchase_order', aliases: ['po number'], data_type: 'string', required: false }], cross_field_rules: [] }],
+    documentProfiles: [{ profile_id: 'acme-invoice', client_id: 'acme', document_type: 'invoice', version: 1, status: 'active', created_by: 'integration-dev', approved_by: 'release-owner', created_at: new Date(Date.now() - 86400000).toISOString(), aliases: { invoice_number: ['Inv #'], total: ['Balance due'] }, required_fields: ['invoice_number', 'total'], date_formats: ['%d %b %Y'], examples: [{ excerpt: 'Inv # INV-1001 Balance due $420.00', fields: { invoice_number: 'INV-1001', total: 420 } }] }, { profile_id: 'acme-invoice', client_id: 'acme', document_type: 'invoice', version: 2, status: 'draft', based_on: 'document-demo', created_by: 'reviewer-demo', approved_by: '', created_at: new Date().toISOString(), aliases: { total: ['Amount payable'] }, required_fields: ['invoice_number', 'total'], date_formats: ['%d %b %Y'], examples: [] }],
     selectors: [{ suggestion_id: 'selector-demo', workflow_id: 'workflow-custom-app-upsert', step_index: 0, strategy: 'visual_anchor', confidence: .89, status: 'proposed', current: { selector: '#name' }, proposed: { role: 'textbox', name: 'Account name' }, created_at: new Date().toISOString() }],
     errors: [],
   }

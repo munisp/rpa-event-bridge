@@ -165,16 +165,17 @@ class BridgeRuntime:
                 for trigger in self.config.documents.triggers:
                     if selected_platforms is not None and trigger.source not in selected_platforms:
                         continue
-                    tasks.append(asyncio.create_task(
-                        self.bus.serve_event_type(
-                            trigger.source,
-                            trigger.event_type,
-                            f"document_intake_{trigger.source}",
-                            self.document_worker.handler(trigger),
-                            stop,
-                        ),
-                        name=f"document:{trigger.source}",
-                    ))
+                    for consumer_index in range(self.config.documents.worker_concurrency):
+                        tasks.append(asyncio.create_task(
+                            self.bus.serve_event_type(
+                                trigger.source,
+                                trigger.event_type,
+                                f"document_intake_{trigger.source}",
+                                self.document_worker.handler(trigger),
+                                stop,
+                            ),
+                            name=f"document:{trigger.source}:{consumer_index + 1}",
+                        ))
             if self.config.notifications.enabled:
                 tasks.append(asyncio.create_task(self._notifications(stop), name="notifications"))
             tasks.append(asyncio.create_task(self._heartbeat(stop), name="heartbeat"))

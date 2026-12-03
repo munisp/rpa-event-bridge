@@ -12,18 +12,25 @@ from ..config import DocumentsConfig
 from ..models import BridgeEvent, SystemName
 from ..telemetry import trace_attributes, traced_async
 from .pipeline import DocumentValidationError, safe_id
+from .repository import DocumentRepository
 
 
 class DocumentFetcher:
-    def __init__(self, config: DocumentsConfig):
+    def __init__(self, config: DocumentsConfig, repository: DocumentRepository | None = None):
         self.config = config
         self.input_dir = Path(config.input_dir)
         self.input_dir.mkdir(parents=True, exist_ok=True)
+        self.repository = repository or DocumentRepository(config)
 
     @traced_async("document.fetch.locate", "document-fetcher")
     async def locate(self, event: BridgeEvent) -> tuple[str, Path]:
         trace_attributes(bridge_event_id=event.event_id)
         document_id = safe_id(str(event.payload.get("document_id") or event.event_id))
+        if event.payload.get("document_ref"):
+            try:
+                return document_id, self.repository.path(str(event.payload["document_ref"]))
+            except ValueError as exc:
+                raise DocumentValidationError(str(exc)) from exc
         if event.payload.get("document_path"):
             supplied = Path(str(event.payload["document_path"]))
             candidate = supplied if supplied.is_absolute() else self.input_dir / supplied
@@ -36,7 +43,7 @@ class DocumentFetcher:
         if event.payload.get("document_url"):
             path = await self._download(event, document_id)
             return document_id, path
-        raise DocumentValidationError("Document event requires document_path or document_url")
+        raise DocumentValidationError("Document event requires document_ref, document_path, or document_url")
 
     async def _download(self, event: BridgeEvent, document_id: str) -> Path:
         source = self.config.sources.get(event.origin)
@@ -49,7 +56,7 @@ class DocumentFetcher:
             raise DocumentValidationError("Document URL scheme is not allowed")
         if parsed.hostname not in source.allowed_hosts:
             raise DocumentValidationError(f"Document host {parsed.hostname!r} is not allowlisted")
-        destination = self.input_dir / f"{document_id}-{uuid.uuid4()}.pdf"
+        destination = self.input_dir / f"{document_id}-{uuid.uuid4()}.document"
         downloader = _AuthenticatedDownloader(source.browser, event.origin)
         await downloader.download(url, destination, self.config.max_file_bytes)
         return destination
@@ -69,7 +76,7 @@ class _AuthenticatedDownloader(PlaywrightBase):
                     raise RuntimeError(f"Document download returned HTTP {response.status}")
                 body = await response.body()
                 if len(body) > max_bytes:
-                    raise DocumentValidationError("Downloaded PDF exceeds the configured size limit")
+                    raise DocumentValidationError("Downloaded document exceeds the configured size limit")
                 temporary = destination.with_name(f".{destination.name}.tmp")
                 temporary.write_bytes(body)
                 os.chmod(temporary, 0o600)

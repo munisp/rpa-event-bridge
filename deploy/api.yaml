@@ -32,7 +32,7 @@ spec:
             matchLabels: {app: legacy-bridge, workload: api}
       containers:
         - name: api
-          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.0.0
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.1.0
           args: ["run", "--config", "/config/production.yaml", "--workload", "api"]
           ports:
             - {name: http, containerPort: 8081}
@@ -40,6 +40,7 @@ spec:
           envFrom: [{secretRef: {name: legacy-bridge-secrets}}]
           volumeMounts:
             - {name: config, mountPath: /config, readOnly: true}
+            - {name: documents, mountPath: /app/artifacts/documents}
           resources:
             requests: {cpu: 500m, memory: 512Mi}
             limits: {cpu: "2", memory: 2Gi}
@@ -60,6 +61,10 @@ spec:
       volumes:
         - name: config
           configMap: {name: legacy-bridge-config}
+        # Shared ReadWriteMany storage with document workers; intake and content APIs
+        # resolve the same content-addressed repository on every replica.
+        - name: documents
+          persistentVolumeClaim: {claimName: legacy-bridge-documents}
 ---
 apiVersion: v1
 kind: Service

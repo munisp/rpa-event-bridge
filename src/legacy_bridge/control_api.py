@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
+import uuid
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .access import AccessManager, Principal
 from .config import BrowserStep
 from .control_models import (
+    DocumentIntelligenceJob, DocumentMappingProfile, DocumentSchema,
     FieldMapping, NotificationRule, ReconciliationFinding, ReconciliationRun,
 )
 from .mapping import mapping_preview
+from .models import BridgeEvent
 from .workflows import WorkflowService
 
 
@@ -71,6 +75,30 @@ class ChangeBody(BaseModel):
 
 class DocumentCorrection(BaseModel):
     fields: dict[str, Any]
+    aliases: dict[str, list[str]] = Field(default_factory=dict)
+    actor: str = Field(default="", max_length=200)
+
+
+class DocumentIntake(BaseModel):
+    source: Literal["custom_app", "salesforce"] = "custom_app"
+    event_type: str = Field(default="document.uploaded", min_length=1, max_length=200)
+    record_id: str = Field(min_length=1, max_length=200)
+    version: str = Field(default="1", min_length=1, max_length=200)
+    event_id: str = Field(default="", max_length=200)
+    correlation_id: str = Field(default="", max_length=200)
+    document_id: str = Field(default="", max_length=200)
+    document_ref: str = Field(default="", max_length=64)
+    content_base64: str = ""
+    client_id: str = Field(default="", max_length=100)
+    document_type: str = Field(default="", max_length=100)
+    schema_id: str = Field(default="", max_length=200)
+    schema_version: int | None = Field(default=None, ge=1)
+    profile_id: str = Field(default="", max_length=200)
+    profile_version: int | None = Field(default=None, ge=1)
+
+
+class DocumentPolicyActivation(BaseModel):
+    version: int | None = Field(default=None, ge=1)
     actor: str = Field(default="", max_length=200)
 
 
@@ -296,13 +324,100 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
     async def activate_change(change_id: str, principal: Principal = approver):
         return (await call(control.activate_change(change_id, principal.subject))).model_dump(mode="json")
 
+    @router.post("/documents/intake", dependencies=[operator])
+    async def submit_document(body: DocumentIntake):
+        if bool(body.content_base64) == bool(body.document_ref):
+            raise HTTPException(status_code=422, detail="Supply exactly one of content_base64 or document_ref")
+        reference = body.document_ref
+        if body.content_base64:
+            encoded_limit = 4 * ((runtime.config.documents.max_file_bytes + 2) // 3) + 4
+            if len(body.content_base64) > encoded_limit:
+                raise HTTPException(status_code=413, detail="Encoded document exceeds the configured size limit")
+            try:
+                content = base64.b64decode(body.content_base64, validate=True)
+                reference, _ = control.document_repository.put(content)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        payload = {
+            key: value for key, value in {
+                "document_id": body.document_id, "document_ref": reference,
+                "client_id": body.client_id, "document_type": body.document_type,
+                "schema_id": body.schema_id, "schema_version": body.schema_version,
+                "profile_id": body.profile_id, "profile_version": body.profile_version,
+            }.items() if value not in (None, "")
+        }
+        event = BridgeEvent(
+            event_id=body.event_id or str(uuid.uuid4()), event_type=body.event_type,
+            origin=body.source, source_record_id=body.record_id, source_version=body.version,
+            correlation_id=body.correlation_id or str(uuid.uuid4()), payload=payload,
+        )
+        return (await call(control.submit_document(event))).model_dump(mode="json")
+
+    @router.get("/documents/jobs", dependencies=[viewer])
+    async def document_jobs(status: str | None = None, limit: int = 500):
+        items = await control.list_document_jobs(min(max(limit, 1), 5000))
+        if status:
+            items = [item for item in items if item.status == status]
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
+    @router.get("/documents/jobs/{job_id}", dependencies=[viewer])
+    async def document_job(job_id: str):
+        item = await control.get("document_job", job_id, DocumentIntelligenceJob)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Unknown document job")
+        return item.model_dump(mode="json")
+
+    @router.get("/documents/schemas", dependencies=[viewer])
+    async def document_schemas():
+        items = await control.list("document_schema", DocumentSchema, 5000)
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
+    @router.post("/documents/schemas", dependencies=[developer])
+    async def create_document_schema(values: dict[str, Any], principal: Principal = developer):
+        item = await call(control.save_document_schema(access.actor(principal, str(values.get("created_by", ""))), **{
+            key: value for key, value in values.items() if key not in {"created_by", "approved_by", "status"}
+        }))
+        return item.model_dump(mode="json")
+
+    @router.post("/documents/schemas/{schema_id}/activate", dependencies=[approver])
+    async def activate_document_schema(schema_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
+        item = await call(control.activate_document_schema(schema_id, access.actor(principal, body.actor), body.version))
+        return item.model_dump(mode="json")
+
+    @router.get("/documents/profiles", dependencies=[viewer])
+    async def document_profiles():
+        items = await control.list("document_profile", DocumentMappingProfile, 5000)
+        return {"items": [item.model_dump(mode="json") for item in items]}
+
+    @router.post("/documents/profiles", dependencies=[developer])
+    async def create_document_profile(values: dict[str, Any], principal: Principal = developer):
+        item = await call(control.save_document_profile(access.actor(principal, str(values.get("created_by", ""))), **{
+            key: value for key, value in values.items() if key not in {"created_by", "approved_by", "status"}
+        }))
+        return item.model_dump(mode="json")
+
+    @router.post("/documents/profiles/{profile_id}/activate", dependencies=[approver])
+    async def activate_document_profile(profile_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
+        item = await call(control.activate_document_profile(profile_id, access.actor(principal, body.actor), body.version))
+        return item.model_dump(mode="json")
+
+    @router.get("/documents/{review_id}/content", dependencies=[viewer])
+    async def document_content(review_id: str, preview: bool = False):
+        path, media_type, filename = await call(control.document_content(review_id, preview))
+        return FileResponse(
+            path, media_type=media_type, filename=filename, content_disposition_type="inline",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     @router.get("/documents", dependencies=[viewer])
     async def documents():
         return {"items": [item.model_dump(mode="json") for item in await control.scan_documents()]}
 
     @router.post("/documents/{review_id}/correct", dependencies=[operator])
     async def correct_document(review_id: str, body: DocumentCorrection, principal: Principal = operator):
-        item = await call(control.correct_document(review_id, access.actor(principal, body.actor), body.fields))
+        item = await call(control.correct_document(
+            review_id, access.actor(principal, body.actor), body.fields, body.aliases,
+        ))
         return item.model_dump(mode="json")
 
     @router.post("/documents/{review_id}/approve", dependencies=[approver])

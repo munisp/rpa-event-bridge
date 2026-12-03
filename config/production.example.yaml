@@ -14,7 +14,8 @@ api:
   host: 0.0.0.0
   port: 8081
   api_key_env: BRIDGE_API_KEY
-  max_request_bytes: 1048576
+  # Base64 intake needs ~4/3 of max_file_bytes plus JSON overhead.
+  max_request_bytes: 67108864
   docs_enabled: true
   # Prefer the isolated workflow-replay CLI; enable only in a controlled replay environment.
   allow_workflow_replay: false
@@ -140,7 +141,7 @@ routes:
     source: custom_app
     target: salesforce
     operation: update_document_analysis
-    fields: [document_id, sha256, page_count, engines, fields, summary, confidence, review_required, text_preview, result_path]
+    fields: [document_id, document_ref, sha256, page_count, source_format, engines, client_id, document_type, schema_id, schema_version, profile_id, profile_version, fields, field_evidence, validation, summary, confidence, review_required, result_path]
 
 sources:
   # Preferred: the custom application inserts outbox rows in the same database
@@ -314,11 +315,26 @@ documents:
       result_event_type: document.analyzed
   input_dir: artifacts/documents/input
   output_dir: artifacts/documents/results
-  max_file_bytes: 52428800
+  # Shared by API and document-worker replicas on encrypted ReadWriteMany storage.
+  repository_dir: artifacts/documents/repository
+  # 45 MiB raw content stays below the 64 MiB base64 API/gateway request cap.
+  max_file_bytes: 47185920
   max_pages: 200
   min_text_chars: 200
+  min_page_text_chars: 20
   low_confidence_threshold: 0.85
   max_event_text_chars: 12000
+  include_text_preview: false
+  # Bounds apply per document-worker process; size replicas and model capacity accordingly.
+  worker_concurrency: 2
+  native_concurrency: 2
+  ocr_concurrency: 1
+  vlm_concurrency: 1
+  conversion_concurrency: 1
+  per_client_concurrency: 2
+  job_timeout_seconds: 600
+  word_conversion_timeout_seconds: 120
+  libreoffice_binary: libreoffice
   docling:
     enabled: true
   paddleocr:

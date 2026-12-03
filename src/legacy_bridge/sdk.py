@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 from datetime import datetime
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 
 import httpx
@@ -50,6 +52,28 @@ def _count_params(
     return {key: value for key, value in values.items() if value is not None}
 
 
+def _document_body(
+    record_id: str, *, path: str | Path | None = None, document_ref: str = "",
+    source: str = "custom_app", event_type: str = "document.uploaded", version: str = "1",
+    document_id: str = "", client_id: str = "", document_type: str = "",
+    schema_id: str = "", schema_version: int | None = None,
+    profile_id: str = "", profile_version: int | None = None,
+    event_id: str = "", correlation_id: str = "",
+) -> dict[str, Any]:
+    if bool(path) == bool(document_ref):
+        raise ValueError("Supply exactly one document path or document reference")
+    return {
+        "record_id": record_id, "source": source, "event_type": event_type,
+        "version": version, "document_id": document_id or (Path(path).stem if path else ""),
+        "document_ref": document_ref,
+        "content_base64": base64.b64encode(Path(path).read_bytes()).decode("ascii") if path else "",
+        "client_id": client_id, "document_type": document_type,
+        "schema_id": schema_id, "schema_version": schema_version,
+        "profile_id": profile_id, "profile_version": profile_version,
+        "event_id": event_id, "correlation_id": correlation_id,
+    }
+
+
 def _detail(response: httpx.Response) -> str:
     try:
         return str(response.json().get("detail", response.text))
@@ -76,6 +100,12 @@ class LegacyBridgeClient:
         if response.is_error:
             raise BridgeAPIError(response.status_code, _detail(response))
         return response.json()
+
+    def _content(self, path: str, **params: Any) -> bytes:
+        response = self.client.get(path, params=params)
+        if response.is_error:
+            raise BridgeAPIError(response.status_code, _detail(response))
+        return response.content
 
     def capabilities(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/capabilities")
@@ -288,8 +318,44 @@ class LegacyBridgeClient:
     def activate_change(self, change_id: str) -> dict[str, Any]:
         return self.control_post(f"changes/{change_id}/activate")
 
-    def correct_document(self, review_id: str, fields: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
-        return self.control_post(f"documents/{review_id}/correct", {"fields": fields, "actor": actor})
+    def submit_document(self, path: str | Path, record_id: str, **options: Any) -> dict[str, Any]:
+        return self.control_post("documents/intake", _document_body(record_id, path=path, **options))
+
+    def submit_document_reference(self, document_ref: str, record_id: str, **options: Any) -> dict[str, Any]:
+        return self.control_post("documents/intake", _document_body(record_id, document_ref=document_ref, **options))
+
+    def list_document_reviews(self) -> dict[str, Any]:
+        return self.control_get("documents")
+
+    def list_document_jobs(self, *, status: str | None = None, limit: int = 500) -> dict[str, Any]:
+        return self.control_get("documents/jobs", status=status, limit=limit)
+
+    def get_document_job(self, job_id: str) -> dict[str, Any]:
+        return self.control_get(f"documents/jobs/{job_id}")
+
+    def list_document_schemas(self) -> dict[str, Any]:
+        return self.control_get("documents/schemas")
+
+    def create_document_schema(self, schema: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("documents/schemas", schema)
+
+    def activate_document_schema(self, schema_id: str, *, version: int | None = None, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/schemas/{schema_id}/activate", {"version": version, "actor": actor})
+
+    def list_document_profiles(self) -> dict[str, Any]:
+        return self.control_get("documents/profiles")
+
+    def create_document_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        return self.control_post("documents/profiles", profile)
+
+    def activate_document_profile(self, profile_id: str, *, version: int | None = None, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/profiles/{profile_id}/activate", {"version": version, "actor": actor})
+
+    def document_content(self, review_id: str, *, preview: bool = False) -> bytes:
+        return self._content(f"/api/v1/control/documents/{review_id}/content", preview=preview)
+
+    def correct_document(self, review_id: str, fields: dict[str, Any], *, aliases: dict[str, list[str]] | None = None, actor: str = "") -> dict[str, Any]:
+        return self.control_post(f"documents/{review_id}/correct", {"fields": fields, "aliases": aliases or {}, "actor": actor})
 
     def approve_document(self, review_id: str, *, publish: bool = True, actor: str = "") -> dict[str, Any]:
         return self.control_post(f"documents/{review_id}/approve", {"publish": publish, "actor": actor})
@@ -347,6 +413,12 @@ class AsyncLegacyBridgeClient:
         if response.is_error:
             raise BridgeAPIError(response.status_code, _detail(response))
         return response.json()
+
+    async def _content(self, path: str, **params: Any) -> bytes:
+        response = await self.client.get(path, params=params)
+        if response.is_error:
+            raise BridgeAPIError(response.status_code, _detail(response))
+        return response.content
 
     async def capabilities(self) -> dict[str, Any]:
         return await self._request("GET", "/api/v1/capabilities")
@@ -559,8 +631,44 @@ class AsyncLegacyBridgeClient:
     async def activate_change(self, change_id: str) -> dict[str, Any]:
         return await self.control_post(f"changes/{change_id}/activate")
 
-    async def correct_document(self, review_id: str, fields: dict[str, Any], *, actor: str = "") -> dict[str, Any]:
-        return await self.control_post(f"documents/{review_id}/correct", {"fields": fields, "actor": actor})
+    async def submit_document(self, path: str | Path, record_id: str, **options: Any) -> dict[str, Any]:
+        return await self.control_post("documents/intake", _document_body(record_id, path=path, **options))
+
+    async def submit_document_reference(self, document_ref: str, record_id: str, **options: Any) -> dict[str, Any]:
+        return await self.control_post("documents/intake", _document_body(record_id, document_ref=document_ref, **options))
+
+    async def list_document_reviews(self) -> dict[str, Any]:
+        return await self.control_get("documents")
+
+    async def list_document_jobs(self, *, status: str | None = None, limit: int = 500) -> dict[str, Any]:
+        return await self.control_get("documents/jobs", status=status, limit=limit)
+
+    async def get_document_job(self, job_id: str) -> dict[str, Any]:
+        return await self.control_get(f"documents/jobs/{job_id}")
+
+    async def list_document_schemas(self) -> dict[str, Any]:
+        return await self.control_get("documents/schemas")
+
+    async def create_document_schema(self, schema: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("documents/schemas", schema)
+
+    async def activate_document_schema(self, schema_id: str, *, version: int | None = None, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/schemas/{schema_id}/activate", {"version": version, "actor": actor})
+
+    async def list_document_profiles(self) -> dict[str, Any]:
+        return await self.control_get("documents/profiles")
+
+    async def create_document_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        return await self.control_post("documents/profiles", profile)
+
+    async def activate_document_profile(self, profile_id: str, *, version: int | None = None, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/profiles/{profile_id}/activate", {"version": version, "actor": actor})
+
+    async def document_content(self, review_id: str, *, preview: bool = False) -> bytes:
+        return await self._content(f"/api/v1/control/documents/{review_id}/content", preview=preview)
+
+    async def correct_document(self, review_id: str, fields: dict[str, Any], *, aliases: dict[str, list[str]] | None = None, actor: str = "") -> dict[str, Any]:
+        return await self.control_post(f"documents/{review_id}/correct", {"fields": fields, "aliases": aliases or {}, "actor": actor})
 
     async def approve_document(self, review_id: str, *, publish: bool = True, actor: str = "") -> dict[str, Any]:
         return await self.control_post(f"documents/{review_id}/approve", {"publish": publish, "actor": actor})

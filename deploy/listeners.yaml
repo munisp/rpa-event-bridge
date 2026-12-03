@@ -32,7 +32,7 @@ spec:
             matchLabels: {app: legacy-bridge, workload: listeners}
       containers:
         - name: bridge
-          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.0.0
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.1.0
           args: ["run", "--config", "/config/production.yaml", "--workload", "listeners"]
           ports: [{name: health, containerPort: 8080}]
           envFrom: [{secretRef: {name: legacy-bridge-secrets}}]

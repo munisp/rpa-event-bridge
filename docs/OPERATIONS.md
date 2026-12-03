@@ -41,10 +41,14 @@ The design does **not** claim exactly-once UI transactions, absolute 100% uptime
 
 ### Document intelligence
 
-- Durable document triggers and result events.
-- Docling extraction, PaddleOCR, and optional VLM fallback.
-- Isolated document workers so model/OCR work cannot stall mission-critical listeners.
-- Host allowlisting, HTTPS defaults, local-path confinement, input limits, and PDF validation.
+- Durable document jobs, reference-only triggers, review-gated result events, and exact policy lineage.
+- Native PDF/DOCX extraction, legacy DOC conversion, embedded-image OCR, page-selective mixed-PDF OCR, Docling, PaddleOCR, and schema-constrained VLM interpretation.
+- Versioned canonical schemas and client profiles with immutable drafts, active-only execution, and creator/approver separation.
+- Per-field values, confidence, source labels, page/bounding-box evidence, deterministic normalization, and cross-field validation.
+- Correction-created alias drafts that never activate automatically.
+- Separate native, OCR, VLM, and LibreOffice resource pools, per-client limits, and full-job deadlines.
+- Isolated document workers so model/OCR/conversion work cannot stall mission-critical listeners.
+- Content-addressed storage, host allowlisting, HTTPS defaults, local-path confinement, signature checks, and input/container limits.
 
 ### Operations and integration surfaces
 
@@ -65,7 +69,7 @@ The design does **not** claim exactly-once UI transactions, absolute 100% uptime
 - Chromium installed through Playwright for browser adapters.
 - Node.js 20+ only when rebuilding the PWA; the Python package already contains its compiled assets.
 - Temporal Server only when `temporal.enabled` is true.
-- Document extras and model services only when document intelligence is enabled.
+- Document extras and model services only when document intelligence is enabled. LibreOffice Writer is required for DOC and fixed-layout Word conversion and is included in `Dockerfile.documents`.
 
 ### Local source installation
 
@@ -141,8 +145,24 @@ The console's **Control plane** navigation exposes each operating stage separate
 - **Reconciliation:** run a bounded comparison for one route. `source_wins` publishes a correction toward the target; `target_wins` uses the matching reverse route and its event type/target; `merge` publishes explicitly supplied merged fields; `ignore` records a decision without publication.
 - **Sessions & secrets:** register a platform/worker-pool binding, credential reference, storage-state reference, and optional sticky worker. Mark healthy only after attended recovery and connectivity verification. Quarantine or revoke compromised state immediately.
 - **Promotion:** submit typed configuration without embedded secrets. The service computes a SHA-256 digest and atomic owner-only artifact. A different approver must approve the creator's change; production activation additionally requires `promotion.allow_production: true`. Optional Git commits use the configured repository/branch. Activation does not restart workloads.
-- **Document review:** inspect extracted/corrected fields and provenance, save corrections, approve and publish, or reject without publishing. Low-confidence results are held when the control-plane review sink is active. Approved event IDs are deterministic per review.
+- **Document intelligence:** submit PDF/DOCX/DOC files, inspect durable jobs, correct only affected fields with evidence, retrieve secure originals/previews, and approve or reject publication. Create immutable canonical-schema and client-profile drafts; a different approver activates them. Alias suggestions create drafts rather than changing production mappings. Low-confidence or invalid results are held, and approved result event IDs are deterministic per review.
 - **Robot adapters:** inspect registered robot targets and use the isolated vendor worker. UiPath and Automation Anywhere jobs complete only after verified `target_record_id` output. OpenRPA recordings remain OpenRPA-native. Desktop, virtual-application, mainframe, and packaged-application workers share the same authenticated claim/complete contract.
+
+### Document intelligence rollout
+
+1. Build a representative evaluation set for each client/document type, including native and scanned pages, mixed PDFs, Word tables, embedded images, inconsistent labels, and expected canonical values.
+2. Create a canonical schema from `examples/document_schema.json`, then create client aliases/date formats/approved examples from `examples/document_profile.json`. Unknown canonical fields in a profile are rejected.
+3. Evaluate a draft against expected values and evidence. Measure exact/normalized accuracy, OCR page recall, validation false accepts, review rate, latency, and resource cost. Do not activate solely because a model returns high confidence.
+4. Have a different approver activate the exact draft versions. Execution never selects drafts, even when they are newer than the active version.
+5. Submit through the console or `submit_document()` and retain the returned job ID. For RPA that needs extracted values, stop the capture workflow after intake and invoke commit from the validated `document.analyzed` route.
+6. Review only affected fields. Save corrections to rerun every deterministic rule, then approve. If a source label is reusable, suggest an alias and have a different approver activate the resulting profile draft after evaluation.
+7. Roll out by client cohort and retain prior active policy versions for controlled rollback. Activation retires the previous active revision of that policy ID, not historical audit records.
+
+The API and document workers must share one encrypted ReadWriteMany documents volume. Without it, one API replica can store a reference that another replica or worker cannot resolve. Back up and restore the repository together with PostgreSQL control records and JetStream; a control record without its referenced content is not a complete restore.
+
+Align raw document and encoded request limits. Base64 requires approximately `4 * ceil(bytes / 3)` plus JSON overhead. The example uses 45 MiB raw documents, a 64 MiB FastAPI/APISIX cap, and expects ingress to allow the same bounded request size. Reference-only intake avoids encoded content entirely.
+
+`worker_concurrency` controls jobs per process; separate native/OCR/VLM/conversion semaphores prevent one engine class from exhausting every slot. `per_client_concurrency` is also per process. Size total capacity by multiplying configured limits by replica count, then load-test model and LibreOffice memory high-water marks. `job_timeout_seconds` includes the full operation, while `word_conversion_timeout_seconds` bounds the isolated conversion subprocess.
 
 ### OIDC, RBAC, and CSRF
 
@@ -344,12 +364,24 @@ Start a rollout from the validated workflow inspector or SDK. Then approve it th
 
 Bulk replay has a 1–500 item bound, a configurable rate up to 100 events/second, and stops at the first publication error. Delivery remains at-least-once; replay does not bypass target idempotency. Use the exact event-count API for accounting, not Prometheus totals.
 
+### Document failure and review recovery
+
+- `queued`/`processing`: inspect queue age and worker health; do not submit duplicates solely because OCR/VLM latency is high.
+- `review_required`: open the linked review, inspect source evidence and validation findings, correct affected fields, and rerun validation before approval. No result event is published while held.
+- `failed`: inspect the bounded error and attempts. Transient acquisition/model failures follow normal retry policy; invalid policy references and unsafe/unsupported inputs are permanent validation failures.
+- `dead_letter`: correct the root cause, then submit a new event using `submit_document_reference()` with the existing SHA-256 reference when the original remains valid. This creates a new deterministic job for the new event; it does not erase the prior failure history.
+- `rejected`: retain the rejection resolution and unpublished result. Submit a new intake event only after the business owner supplies an acceptable document.
+
+Original and preview content endpoints require viewer access and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Do not copy repository files into public static storage. Document text, extracted values, credentials, event IDs, and record IDs must stay out of telemetry/Prometheus labels and ordinary logs.
+
 ## 8. Production acceptance checklist
 
 - Run real PostgreSQL, JetStream, APISIX, collector, and alert tests in staging.
 - Exercise actual legacy systems with least-privilege accounts and attended MFA recovery.
 - Run production OpenRPA robots against durable jobs and verified completion.
-- Validate document model inference, limits, retention, and sensitive-data handling.
+- Validate real PDF/DOCX/DOC model inference, page-selective OCR, LibreOffice isolation, policy governance, job deadlines, shared-volume failover, retention, and sensitive-data handling.
+- Run per-client document evaluation and verify that review-required results never publish, blocking corrections fail approval, and alias drafts require separate activation.
+- Verify API/worker repository restore together with PostgreSQL and JetStream; test encoded-intake limits through ingress, APISIX, and FastAPI.
 - Test Temporal worker failover, approval timeout, canary delay, and API restart behavior.
 - Test browser-state encryption, backup, restoration, and revocation.
 - Verify backup/restore for PostgreSQL and JetStream and rehearse reconciliation.

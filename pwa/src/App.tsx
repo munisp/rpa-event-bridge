@@ -34,7 +34,7 @@ const controlNav: Array<{ id: ControlView; label: string; icon: typeof Activity;
   { id: 'reconciliation', label: 'Reconciliation', icon: ListChecks, detail: 'Resolve field conflicts' },
   { id: 'sessions', label: 'Sessions & secrets', icon: ShieldCheck, detail: 'Managed browser state' },
   { id: 'promotion', label: 'Promotion', icon: GitBranch, detail: 'Git-backed approvals' },
-  { id: 'documents', label: 'Document review', icon: FileCheck2, detail: 'Correct before publish' },
+  { id: 'documents', label: 'Document intelligence', icon: FileCheck2, detail: 'Jobs, evidence, and client policies' },
   { id: 'adapters', label: 'Robot adapters', icon: Bot, detail: 'Desktop and vendor robots' },
 ]
 const controlViews = new Set<View>(controlNav.map(item => item.id))

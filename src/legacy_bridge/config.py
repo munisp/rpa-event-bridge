@@ -244,7 +244,7 @@ class APIConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = Field(default=8081, ge=1024, le=65535)
     api_key_env: str = "BRIDGE_API_KEY"
-    max_request_bytes: int = Field(default=1048576, ge=1024, le=10485760)
+    max_request_bytes: int = Field(default=1048576, ge=1024, le=67108864)
     docs_enabled: bool = True
     allow_workflow_replay: bool = False
 
@@ -307,11 +307,23 @@ class DocumentsConfig(BaseModel):
     sources: dict[SystemName, DocumentSourceConfig] = Field(default_factory=dict)
     input_dir: str = "artifacts/documents/input"
     output_dir: str = "artifacts/documents/results"
+    repository_dir: str = "artifacts/documents/repository"
     max_file_bytes: int = Field(default=52428800, ge=1024)
     max_pages: int = Field(default=200, ge=1, le=5000)
     min_text_chars: int = Field(default=200, ge=0)
+    min_page_text_chars: int = Field(default=20, ge=0)
     low_confidence_threshold: float = Field(default=0.85, ge=0, le=1)
     max_event_text_chars: int = Field(default=12000, ge=100)
+    include_text_preview: bool = False
+    worker_concurrency: int = Field(default=2, ge=1, le=100)
+    native_concurrency: int = Field(default=2, ge=1, le=100)
+    ocr_concurrency: int = Field(default=1, ge=1, le=100)
+    vlm_concurrency: int = Field(default=1, ge=1, le=100)
+    conversion_concurrency: int = Field(default=1, ge=1, le=100)
+    per_client_concurrency: int = Field(default=2, ge=1, le=100)
+    job_timeout_seconds: float = Field(default=600, gt=0, le=86400)
+    word_conversion_timeout_seconds: float = Field(default=120, gt=0, le=3600)
+    libreoffice_binary: str = "libreoffice"
     docling: DoclingConfig = Field(default_factory=DoclingConfig)
     paddleocr: PaddleOCRConfig = Field(default_factory=PaddleOCRConfig)
     vlm: VLMConfig = Field(default_factory=VLMConfig)

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .models import SystemName, utc_now
 
@@ -186,6 +186,121 @@ class ChangeRequest(BaseModel):
     updated_at: str = Field(default_factory=lambda: utc_now().isoformat())
 
 
+class CanonicalFieldDefinition(BaseModel):
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$", max_length=200)
+    aliases: list[str] = Field(default_factory=list, max_length=100)
+    data_type: Literal["string", "integer", "number", "boolean", "date", "datetime", "email"] = "string"
+    required: bool = False
+    allowed_values: list[Any] = Field(default_factory=list, max_length=500)
+    pattern: str = Field(default="", max_length=1000)
+    minimum: float | None = None
+    maximum: float | None = None
+
+
+class DocumentCrossFieldRule(BaseModel):
+    kind: Literal["date_order", "sum_equals"]
+    fields: list[str] = Field(min_length=2, max_length=20)
+    target: str = ""
+    tolerance: float = Field(default=0.01, ge=0)
+
+
+class DocumentSchema(BaseModel):
+    schema_id: str
+    name: str = Field(min_length=1, max_length=200)
+    document_type: str = Field(pattern=r"^[a-z][a-z0-9_-]*$", max_length=100)
+    version: int = Field(default=1, ge=1)
+    fields: list[CanonicalFieldDefinition] = Field(min_length=1, max_length=500)
+    cross_field_rules: list[DocumentCrossFieldRule] = Field(default_factory=list, max_length=100)
+    status: Literal["draft", "active", "retired"] = "draft"
+    created_by: str = ""
+    approved_by: str = ""
+    created_at: str = Field(default_factory=lambda: utc_now().isoformat())
+
+    @model_validator(mode="after")
+    def validate_fields(self) -> "DocumentSchema":
+        names = [item.name for item in self.fields]
+        if len(names) != len(set(names)):
+            raise ValueError("Canonical schema field names must be unique")
+        known = set(names)
+        for rule in self.cross_field_rules:
+            references = set(rule.fields) | ({rule.target} if rule.target else set())
+            if not references <= known:
+                raise ValueError("Cross-field rule references an unknown canonical field")
+            if rule.kind == "sum_equals" and not rule.target:
+                raise ValueError("sum_equals requires a target field")
+        return self
+
+
+class DocumentExample(BaseModel):
+    excerpt: str = Field(min_length=1, max_length=4000)
+    fields: dict[str, Any] = Field(default_factory=dict, max_length=100)
+
+
+class DocumentMappingProfile(BaseModel):
+    profile_id: str
+    client_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", max_length=100)
+    document_type: str = Field(pattern=r"^[a-z][a-z0-9_-]*$", max_length=100)
+    version: int = Field(default=1, ge=1)
+    aliases: dict[str, list[str]] = Field(default_factory=dict, max_length=500)
+    required_fields: list[str] = Field(default_factory=list, max_length=500)
+    date_formats: list[str] = Field(default_factory=list, max_length=30)
+    examples: list[DocumentExample] = Field(default_factory=list, max_length=20)
+    status: Literal["draft", "active", "retired"] = "draft"
+    based_on: str = ""
+    created_by: str = ""
+    approved_by: str = ""
+    created_at: str = Field(default_factory=lambda: utc_now().isoformat())
+
+
+class DocumentCandidate(BaseModel):
+    source_label: str = Field(default="", max_length=500)
+    value: Any = None
+    canonical_field: str = Field(default="", max_length=200)
+    confidence: float = Field(default=0.5, ge=0, le=1)
+    page: int = Field(default=0, ge=0)
+    bounding_box: list[float] = Field(default_factory=list, max_length=4)
+    method: str = Field(default="vlm", max_length=100)
+    excerpt: str = Field(default="", max_length=500)
+
+
+class DocumentFieldValue(BaseModel):
+    value: Any = None
+    raw_value: Any = None
+    confidence: float = Field(default=0, ge=0, le=1)
+    status: Literal["valid", "invalid", "unresolved", "corrected"] = "unresolved"
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class DocumentValidationIssue(BaseModel):
+    field: str = ""
+    code: str
+    message: str = Field(max_length=1000)
+    severity: Literal["warning", "error"] = "error"
+
+
+class DocumentIntelligenceJob(BaseModel):
+    job_id: str
+    event_id: str
+    document_id: str
+    document_ref: str = ""
+    client_id: str = ""
+    document_type: str = ""
+    schema_id: str = ""
+    profile_id: str = ""
+    source: SystemName = "custom_app"
+    source_record_id: str = ""
+    correlation_id: str = ""
+    status: Literal["queued", "processing", "review_required", "completed", "failed", "dead_letter", "rejected"] = "queued"
+    attempts: int = 0
+    error: str = ""
+    result_event_id: str = ""
+    review_id: str = ""
+    result_path: str = ""
+    created_at: str = Field(default_factory=lambda: utc_now().isoformat())
+    updated_at: str = Field(default_factory=lambda: utc_now().isoformat())
+    completed_at: str | None = None
+
+
 class DocumentReview(BaseModel):
     review_id: str
     document_id: str
@@ -194,6 +309,14 @@ class DocumentReview(BaseModel):
     source: SystemName = "custom_app"
     source_record_id: str = ""
     correlation_id: str = ""
+    client_id: str = ""
+    document_type: str = ""
+    schema_id: str = ""
+    schema_version: int = 0
+    profile_id: str = ""
+    profile_version: int = 0
+    document_ref: str = ""
+    source_format: str = "pdf"
     sha256: str = ""
     page_count: int = 0
     engines: list[str] = Field(default_factory=list)
@@ -201,9 +324,16 @@ class DocumentReview(BaseModel):
     fields: dict[str, Any] = Field(default_factory=dict)
     corrected_fields: dict[str, Any] = Field(default_factory=dict)
     provenance: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    field_evidence: dict[str, DocumentFieldValue] = Field(default_factory=dict)
+    validation_issues: list[DocumentValidationIssue] = Field(default_factory=list)
+    review_fields: list[str] = Field(default_factory=list)
+    unmapped_labels: list[str] = Field(default_factory=list)
+    alias_suggestions: dict[str, list[str]] = Field(default_factory=dict)
+    mapping_draft_id: str = ""
     confidence: float = Field(default=0, ge=0, le=1)
     source_summary: str = ""
     result_path: str = ""
+    preview_path: str = ""
     reviewer: str = ""
     resolution: str = ""
     created_at: str = Field(default_factory=lambda: utc_now().isoformat())

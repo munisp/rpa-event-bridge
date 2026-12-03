@@ -7,6 +7,10 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
+# LibreOffice renders legacy DOC and complex Word layouts in an isolated process.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libreoffice-writer fonts-liberation && \
+    rm -rf /var/lib/apt/lists/*
 # CPU baseline. Build a separately tested CUDA image for GPU/VLM workloads.
 RUN pip install '.[documents]' && playwright install --with-deps chromium
 

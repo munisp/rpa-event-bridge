@@ -46,7 +46,7 @@ def configure_telemetry(config: TelemetryConfig, component: str) -> None:
         resource = Resource.create({
             "service.name": f"{config.service_name}-{component}",
             "service.namespace": config.service_name,
-            "service.version": "3.0.0",
+            "service.version": "3.1.0",
             "service.instance.id": os.environ.get("POD_NAME", socket.gethostname()),
             "deployment.environment.name": config.environment,
             "bridge.component": component,

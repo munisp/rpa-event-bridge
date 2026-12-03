@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import hashlib
 import json
@@ -12,11 +13,15 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from .control_models import (
-    BrowserSessionInfo, ChangeRequest, ConnectorManifest, DocumentReview, HumanTask,
+    BrowserSessionInfo, ChangeRequest, ConnectorManifest, DocumentIntelligenceJob,
+    DocumentMappingProfile, DocumentReview, DocumentSchema, HumanTask,
     IntegrationTemplate, LiveEvent, NotificationDelivery, NotificationRule,
     ReconciliationFinding, ReconciliationRun, SelectorSuggestion,
 )
 from .control_store import ControlStore
+from .document_control import DocumentControlMixin
+from .documents.intelligence import validate_canonical_values
+from .documents.repository import DocumentRepository
 from .mapping import transform_payload
 from .models import BridgeEvent, EventLedgerEntry, utc_now
 from .notifications import NotificationDispatcher
@@ -28,7 +33,7 @@ log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
-class ControlPlaneService:
+class ControlPlaneService(DocumentControlMixin):
     """Durable operator services; never stores legacy credentials or browser cookies."""
 
     def __init__(self, runtime, store: ControlStore):
@@ -39,6 +44,8 @@ class ControlPlaneService:
         self.promotion = PromotionService(runtime.config.promotion)
         self.sessions = BrowserSessionManager(runtime.config.sessions)
         self.secrets = SecretResolver(runtime.config.sessions)
+        self.document_repository = DocumentRepository(runtime.config.documents)
+        self._document_policy_lock = asyncio.Lock()
 
     async def start(self) -> None:
         await self.store.start()
@@ -331,121 +338,24 @@ class ControlPlaneService:
         return change
 
     async def register_document_review(self, *, trigger, event: BridgeEvent, result, result_path: Path) -> DocumentReview:
-        review_id = str(uuid.uuid5(
-            uuid.NAMESPACE_URL, f"document-review:{event.event_id}:{result.sha256}",
-        ))
-        existing = await self.get("document_review", review_id, DocumentReview)
-        if existing is not None:
-            return existing
-        review = DocumentReview(
-            review_id=review_id, document_id=result.document_id, event_id=event.event_id,
-            route=trigger.result_event_type, source=event.origin,
-            source_record_id=event.source_record_id, correlation_id=event.correlation_id,
-            sha256=result.sha256, page_count=result.page_count, engines=result.engines,
-            fields=result.fields, confidence=result.confidence, source_summary=result.summary,
-            result_path=str(result_path),
-            provenance={
-                key: {"engines": result.engines, "confidence": result.confidence}
-                for key in result.fields
-            },
+        return await super().register_document_review(
+            trigger=trigger, event=event, result=result, result_path=result_path,
         )
-        await self.put("document_review", review_id, review, insert_only=True)
-        await self.create_task(
-            kind="document", title=f"Validate extracted document {result.document_id}",
-            platform=event.origin, event_id=event.event_id, document_id=result.document_id,
-            evidence={"review_id": review_id, "confidence": result.confidence},
-            created_by="document-worker",
-        )
-        await self.publish(
-            "document.review_required", platform=event.origin,
-            reference_id=review_id, detail=result.document_id,
-        )
-        return review
 
     async def scan_documents(self) -> list[DocumentReview]:
-        output = Path(self.runtime.config.documents.output_dir).resolve()
-        if not output.is_dir():
-            return []
-        reviews = []
-        for path in output.glob("*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if not data.get("review_required"):
-                    continue
-                review_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"document-review:{data['document_id']}:{data['sha256']}"))
-                existing = await self.get("document_review", review_id, DocumentReview)
-                if existing:
-                    reviews.append(existing)
-                    continue
-                review = DocumentReview(
-                    review_id=review_id, document_id=data["document_id"], fields=data.get("fields", {}),
-                    confidence=data.get("confidence", 0), source_summary=data.get("summary", ""),
-                    result_path=str(path), sha256=data.get("sha256", ""), page_count=data.get("page_count", 0),
-                    engines=data.get("engines", []),
-                    provenance={key: {"engines": data.get("engines", []), "confidence": data.get("confidence", 0)} for key in data.get("fields", {})},
-                )
-                await self.put("document_review", review_id, review)
-                reviews.append(review)
-            except (ValueError, KeyError, OSError):
-                log.warning("Invalid document review artifact", exc_info=True)
-        return reviews
+        return await super().scan_documents()
 
-    async def correct_document(self, review_id: str, actor: str, fields: dict[str, Any]) -> DocumentReview:
-        review = await self.get("document_review", review_id, DocumentReview)
-        if review is None or review.status not in {"pending", "corrected"}:
-            raise ValueError("Document review is not editable")
-        review.corrected_fields = fields
-        review.status = "corrected"
-        review.reviewer = actor
-        review.updated_at = utc_now().isoformat()
-        await self.put("document_review", review_id, review)
-        await self.audit("document_corrected", actor, review_id, {"fields": sorted(fields)})
-        return review
+    async def correct_document(
+        self, review_id: str, actor: str, fields: dict[str, Any],
+        aliases: dict[str, list[str]] | None = None,
+    ) -> DocumentReview:
+        return await super().correct_document(review_id, actor, fields, aliases)
 
     async def approve_document(self, review_id: str, actor: str, publish: bool = True) -> DocumentReview:
-        review = await self.get("document_review", review_id, DocumentReview)
-        if review is None or review.status not in {"pending", "corrected"}:
-            raise ValueError("Document review cannot be approved")
-        review.status = "approved"
-        review.reviewer = actor
-        review.resolution = "approved_with_corrections" if review.corrected_fields else "approved_as_extracted"
-        review.updated_at = utc_now().isoformat()
-        if publish:
-            if not review.source_record_id:
-                # Imported artifacts remain reviewable but cannot fabricate a source route.
-                raise ValueError("Document has no source event context; register it through a document trigger first")
-            values = {
-                "document_id": review.document_id, "sha256": review.sha256,
-                "page_count": review.page_count, "engines": review.engines,
-                "fields": {**review.fields, **review.corrected_fields},
-                "human_reviewed": True, "reviewer": actor,
-            }
-            event = BridgeEvent(
-                event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"document-approved:{review_id}")),
-                event_type=review.route or "document.analyzed", origin=review.source,
-                source_record_id=review.source_record_id, source_version=review.sha256,
-                correlation_id=review.correlation_id or str(uuid.uuid4()), payload=values,
-            )
-            await self.runtime.bus.publish(event)
-        await self.put("document_review", review_id, review)
-        await self.audit("document_approved", actor, review_id, {"published": publish})
-        await self.publish("document.approved", platform=review.source, reference_id=review.document_id)
-        return review
+        return await super().approve_document(review_id, actor, publish)
 
     async def reject_document(self, review_id: str, actor: str, resolution: str) -> DocumentReview:
-        if not resolution:
-            raise ValueError("Document rejection requires a reason")
-        review = await self.get("document_review", review_id, DocumentReview)
-        if review is None or review.status not in {"pending", "corrected"}:
-            raise ValueError("Document review cannot be rejected")
-        review.status = "rejected"
-        review.reviewer = actor
-        review.resolution = resolution[:2000]
-        review.updated_at = utc_now().isoformat()
-        await self.put("document_review", review_id, review)
-        await self.audit("document_rejected", actor, review_id, {"resolution": review.resolution})
-        await self.publish("document.rejected", platform=review.source, reference_id=review_id)
-        return review
+        return await super().reject_document(review_id, actor, resolution)
 
     async def suggest_selector(self, **values: Any) -> SelectorSuggestion:
         suggestion = SelectorSuggestion(suggestion_id=str(uuid.uuid4()), **values)

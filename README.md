@@ -19,8 +19,8 @@ Open-source, bidirectional synchronization between a custom web application and 
 - Reconciliation of visible source/target records.
 - Dead-letter replay.
 - Stateful in-memory adapters for an end-to-end behavioral demo.
-- Isolated Docling → PaddleOCR → VLM document intelligence with durable result events.
-- Confined local files and authenticated, host-allowlisted legacy PDF downloads.
+- Isolated native PDF/DOCX/DOC extraction, page-selective PaddleOCR, schema-constrained VLM interpretation, deterministic validation, and durable result events.
+- Content-addressed document storage, reference-only events, confined local files, and authenticated, host-allowlisted downloads.
 - Managed browser session probes, reauthentication, and atomic credential-state persistence.
 - Liveness, readiness, listener/authentication health, and Prometheus metrics.
 - Real synthetic transactions through configured target UI workflows.
@@ -55,7 +55,7 @@ The installable PWA and synchronous/asynchronous SDKs now cover the complete ope
 10. Durable reconciliation runs and explicit source-wins, target-wins, merge, and ignore decisions.
 11. Managed browser-session records and environment, Kubernetes, Vault, or OpenBao secret references resolved at execution time.
 12. Typed configuration validation, immutable SHA-256 artifacts, separation of duties, activation controls, and optional Git commits.
-13. Document correction, provenance review, approval/publication, and rejection without publication.
+13. Canonical document schemas, governed client terminology, evidence-level validation/review, correction-created profile drafts, and approval-gated publication.
 14. Shared durable jobs for OpenRPA, UiPath Orchestrator, Automation Anywhere Control Room, desktop/virtual applications, mainframes, and packaged applications.
 
 See [docs/OPERATIONS.md](docs/OPERATIONS.md) for security boundaries and operating procedures. `config/production.example.yaml`, `config/synthetic.yaml`, `examples/debezium-http-sink.json`, and `examples/robots/vendor_worker.py` provide deployable starting points.
@@ -131,7 +131,7 @@ This override uses `config/synthetic.yaml` for bidirectional Playwright polling 
 
 ## Public REST API
 
-Enable `api.enabled` and set the environment variable named by `api.api_key_env`. The application authenticates every request with `X-API-Key`, even when APISIX has already authenticated the consumer. The default maximum request size is 1 MiB; OpenAPI documentation is available at `/docs` on the internal API when `docs_enabled` is true.
+Enable `api.enabled` and set the environment variable named by `api.api_key_env`. The application authenticates every request with `X-API-Key`, even when APISIX has already authenticated the consumer. The default maximum request size is 1 MiB; the production example raises it to 64 MiB for base64 document intake and aligns the raw-file and gateway limits. OpenAPI documentation is available at `/docs` on the internal API when `docs_enabled` is true.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
@@ -146,6 +146,11 @@ Enable `api.enabled` and set the environment variable named by `api.api_key_env`
 | `GET` | `/api/v1/auth/me` | Read the authenticated OIDC/API-key subject and roles |
 | `GET` | `/api/v1/control/overview` | Read open recovery, reconciliation, and document work |
 | `GET` | `/api/v1/control/events/stream` | Authenticated, ordered live operational SSE (headers/cookies only) |
+| `POST` | `/api/v1/control/documents/intake` | Store PDF/DOCX/DOC content by SHA-256 and queue reference-only asynchronous analysis |
+| `GET` | `/api/v1/control/documents/jobs` | Inspect durable document processing, review, completion, and failure states |
+| `GET/POST` | `/api/v1/control/documents/schemas` | List or draft versioned canonical business schemas |
+| `GET/POST` | `/api/v1/control/documents/profiles` | List or draft governed client alias/example profiles |
+| `GET` | `/api/v1/control/documents/{review_id}/content` | Authenticated no-store original or fixed-layout preview content |
 | `GET/POST` | `/api/v1/control/*` | Preflight, mappings, tasks, notifications, catalog, reconciliation, sessions, promotion, documents, selectors, and workflow debugging |
 | `GET` | `/api/v1/events/{event_id}` | Route status plus authoritative lifecycle history |
 | `GET` | `/api/v1/event-counts` | Exact unique-event and transition counts with filters |
@@ -196,7 +201,7 @@ legacy-bridge run --config config/production.yaml --workload api
 
 ## Python SDK
 
-The package exports synchronous and asynchronous clients. Both support platform and route discovery, circuit status/reset, event intake, lifecycle history, exact counts, single/bulk dead-letter replay, workflow recording/import/rollout/replay, and OpenRPA job operations.
+The package exports synchronous and asynchronous clients. Both support platform and route discovery, circuit status/reset, event intake, lifecycle history, exact counts, single/bulk dead-letter replay, workflow recording/import/rollout/replay, OpenRPA jobs, and document intake/jobs/policies/review/content.
 
 ```python
 from legacy_bridge import LegacyBridgeClient
@@ -213,7 +218,7 @@ with LegacyBridgeClient("https://gateway.example.com", "replace-with-api-key") a
     print(client.event_status(result["event_id"]))
 ```
 
-Use `AsyncLegacyBridgeClient` with `async with` and `await` in asynchronous applications. HTTP failures raise `BridgeAPIError` with `status_code` and server `detail`. See `examples/sdk_publish.py` for a runnable example.
+Use `AsyncLegacyBridgeClient` with `async with` and `await` in asynchronous applications. HTTP failures raise `BridgeAPIError` with `status_code` and server `detail`. See `examples/sdk_publish.py` and `examples/sdk_documents.py` for runnable examples.
 
 ## OpenRPA and OpenIAP integration
 
@@ -238,7 +243,7 @@ The integration uses documented HTTP contracts and does not depend on a particul
 
 ## Bridge Control PWA
 
-Open `/console/` through APISIX. In addition to guided setup, recording, rollout, and replay, v3 includes preflight, mapping design, workflow debugging, human recovery, live operations, notifications, connector/templates, capture setup, reconciliation, managed sessions, configuration promotion, document validation, and robot-adapter workspaces.
+Open `/console/` through APISIX. In addition to guided setup, recording, rollout, and replay, v3 includes preflight, mapping design, workflow debugging, human recovery, live operations, notifications, connector/templates, capture setup, reconciliation, managed sessions, configuration promotion, and robot-adapter workspaces. Document intelligence adds asynchronous intake, durable-job monitoring, affected-field evidence review, secure content retrieval, canonical schemas, client profiles, and activation controls.
 
 Use **Continue with OIDC / OAuth2** when OIDC is configured, or API-key compatibility otherwise. OIDC uses Authorization Code + PKCE, a signed Strict/HttpOnly session cookie, and a CSRF token returned by `/api/v1/auth/me`; no token or API key is placed in an SSE query string. Role enforcement remains server-side. Static console assets are public; all API calls remain authenticated. API keys are held in memory and never persisted to browser storage. The compiled PWA and maskable icons are included in the Python package; see `pwa/README.md` to rebuild it.
 
@@ -512,41 +517,91 @@ result = client.replay_dead_letters(
 
 `002_rpa_jobs.sql` adds robot jobs, `003_workflows.sql` adds recording/workflow governance, `004_platform_circuits.sql` adds shared outage state, `005_event_ledger.sql` adds exact event accounting, and `006_control_plane.sql` adds generic robot adapter identity and the v3 control plane. `legacy-bridge migrate` applies all packaged SQL migrations in order. Add retention jobs for old audit, write, terminal robot-job, control-event, and ledger rows only after establishing compliance and historical-reporting requirements.
 
-## PDF document intelligence
+## PDF and Word document intelligence
 
-The production template enables a `document.uploaded` trigger and a durable `document.analyzed` result event. The input payload contains a business record ID plus either `document_path` or `document_url`:
+Document analysis is an asynchronous sidecar, not work inside a browser/RPA listener. A capture workflow stores the document and publishes a reference; extraction, validation, review, and result publication run independently. When a target write needs extracted values, split the robot workflow into **capture** and **commit**: capture ends after `document.uploaded`, and the validated `document.analyzed` route drives commit. Review-required documents never publish before approval.
 
-```json
-{
-  "document_id": "DOC-1001",
-  "document_path": "customer-1001.pdf"
-}
+Supported inputs are PDF, DOCX, and legacy OLE DOC. Real signatures are checked rather than trusting filename extensions. Native PDF text and OOXML Word paragraphs, tables, headers, and footers are used first. Embedded Word images are OCR-eligible, mixed PDFs render only pages below `min_page_text_chars`, and isolated headless LibreOffice converts DOC or a DOCX that needs fixed-layout rendering. Unsupported, encrypted, malformed, oversized, over-page-limit, and unsafe container inputs are rejected.
+
+### Content-addressed intake
+
+`POST /api/v1/control/documents/intake` accepts exactly one of `content_base64` or an existing `document_ref`. Originals are deduplicated by SHA-256 under `documents.repository_dir`; JetStream events carry only metadata and the reference. Path/URL intake remains available for existing deployments, and those documents are adopted into the repository before analysis. Relative paths stay confined to `documents.input_dir`; downloads require HTTPS and an exact hostname in `allowed_hosts`.
+
+```python
+from legacy_bridge import LegacyBridgeClient
+
+with LegacyBridgeClient("https://gateway.example.com", "replace-with-api-key", timeout=60) as client:
+    job = client.submit_document(
+        "invoice-1042.pdf", "CUS-1042",
+        source="custom_app", client_id="acme", document_type="invoice",
+        schema_id="invoice-canonical", profile_id="acme-invoice",
+    )
+    print(job["job_id"], job["status"])
 ```
 
-Relative paths are confined to `documents.input_dir`; absolute paths must also resolve inside it. Downloads require HTTPS and an exact hostname in `allowed_hosts`. Files are checked for size, PDF signature, encryption, and page count.
+`AsyncLegacyBridgeClient` exposes the same document methods. See `examples/sdk_documents.py`. The returned job is durable and can be tracked with `get_document_job(job_id)` or `list_document_jobs(status="review_required")`. States are `queued`, `processing`, `review_required`, `completed`, `failed`, `dead_letter`, and `rejected`.
 
-Processing order:
+### Canonical schemas and governed client profiles
 
-1. **Docling** extracts layout-aware Markdown and structured JSON.
-2. **PaddleOCR** runs when extracted text is below the configured threshold.
-3. **VLM fallback** runs when confidence remains low or text is still insufficient. `mode: always` is also supported.
+A canonical schema defines business field names independently of any client's labels. A client mapping profile adds aliases, required-field overrides, date formats, and approved semantic examples. Start with `examples/document_schema.json` and `examples/document_profile.json`.
 
-The VLM client calls an OpenAI-compatible private endpoint and requests structured fields, a summary, confidence, and a review flag. Full analysis is written atomically as JSON. The result event carries fields, confidence, review status, and a bounded text preview—not an unbounded PDF or full model response.
+```python
+import json
+from pathlib import Path
 
-Install the optional model dependencies in the document image:
+schema = json.loads(Path("examples/document_schema.json").read_text())
+schema["created_by"] = "integration-developer"
+created = client.create_document_schema(schema)
+client.activate_document_schema(
+    created["schema_id"], version=created["version"], actor="document-approver",
+)
+
+profile = json.loads(Path("examples/document_profile.json").read_text())
+profile["created_by"] = "integration-developer"
+created_profile = client.create_document_profile(profile)
+client.activate_document_profile(
+    created_profile["profile_id"], version=created_profile["version"], actor="document-approver",
+)
+```
+
+Creation always creates an immutable `draft`; execution resolves only `active` versions. Activating a draft retires the previous active revision of that policy ID and requires a different actor from its creator. A newer draft never hides an older active version. Explicit `schema_version`/`profile_version` intake options support exact-version evaluation and rollback testing.
+
+Extraction tries normalized schema/profile aliases and client examples before semantic VLM interpretation. Ambiguous aliases and unknown semantic keys are not guessed into canonical fields. Deterministic normalization supports strings, integers, numbers, booleans, dates, datetimes, and email; validation covers required values, patterns, ranges, allowed values, date ordering, and sum-equals rules.
+
+### Evidence, review, and controlled learning
+
+Every canonical field retains its normalized and raw values, confidence, status, source label, page, method, excerpt, and bounding box when available. Only affected fields require correction. Approval reruns all deterministic rules and blocks error-severity findings; warnings remain visible. Rejection keeps the result unpublished.
+
+```python
+review = client.correct_document(
+    "REVIEW_ID", {"total": 1680},
+    aliases={"total": ["Amount payable"]}, actor="reviewer-one",
+)
+client.approve_document(review["review_id"], actor="document-approver")
+```
+
+Approved alias suggestions create a **draft client profile**, never an automatic production change. The console's Document intelligence workspace includes intake, durable jobs, evidence-backed review, secure original/preview retrieval, schema/profile drafts, and separate activation. `document_content(review_id, preview=True)` returns bytes through the authenticated no-store content API.
+
+Result events include canonical fields, field evidence, exact policy versions, validation findings, references, and optional text preview. `include_text_preview` defaults to `false`. Document bytes, sensitive values, and full source text are not put in telemetry or ordinary logs.
+
+### Deployment and resource bounds
+
+Install model dependencies and run the isolated workload:
 
 ```bash
 pip install -e '.[documents]'
-# Prefetch and regression-test model artifacts before production deployment.
-```
-
-Run document processing separately from listeners:
-
-```bash
 legacy-bridge run --config config/production.yaml --workload documents
 ```
 
-`Dockerfile.documents` is the CPU baseline. Build and test a device-specific image before enabling GPUs. Model packages and model artifacts are large and are intentionally excluded from the core listener image.
+`Dockerfile.documents` includes LibreOffice Writer and is the CPU baseline. Prefetch and regression-test model artifacts; build and test a device-specific image before enabling GPUs. Keep OCR/VLM/conversion processes out of listener pods.
+
+The API and every document-worker replica must mount the **same encrypted ReadWriteMany volume** at the configured documents root so intake, workers, and content downloads see one repository. `deploy/api.yaml` and `deploy/document-workers.yaml` both reference `legacy-bridge-documents`; provision that PVC for the target storage class and include it in backup, retention, and restore drills.
+
+The production example uses a 45 MiB raw-file limit and a 64 MiB API/APISIX request limit, leaving room for base64 expansion and JSON metadata. If either document size or intake encoding changes, align `documents.max_file_bytes`, `api.max_request_bytes`, APISIX `client_max_body_size`, ingress limits, and client timeouts. Existing `document_ref` intake does not require large request bodies.
+
+`worker_concurrency` bounds jobs per process; `native_concurrency`, `ocr_concurrency`, `vlm_concurrency`, and `conversion_concurrency` isolate resource pools. `per_client_concurrency` prevents one tenant from monopolizing a worker, and `job_timeout_seconds` bounds the complete job. `word_conversion_timeout_seconds` separately bounds LibreOffice. Limits are per process, so multiply by replicas when sizing CPU, RAM, GPU, and downstream VLM capacity. Multiple consumers share one durable JetStream consumer name per trigger.
+
+Before broad rollout, keep a per-client evaluation set with expected canonical values and reviewed evidence. Measure exact/normalized field accuracy, page-level OCR recall, validation false-accept rate, review rate, latency, and cost by method. Activate a new policy for a small client cohort first, compare results, and retain the prior active version for controlled rollback.
 
 ## Legacy authentication
 

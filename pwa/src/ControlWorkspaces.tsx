@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Activity, ArrowRight, Bell, Bot, Check, CheckCircle2, ChevronRight, CircleAlert,
-  ClipboardCheck, CloudCog, Copy, FileCheck2, GitBranch, Inbox, Play,
+  ClipboardCheck, CloudCog, Copy, GitBranch, Inbox, Play,
   Plus, Radio, RefreshCw, Route, Save, Send, ShieldCheck, Sparkles, Square,
   Trash2, UserCheck, WandSparkles, X,
 } from 'lucide-react'
 import type { AuthUser, BridgeClient, BridgeData, ControlData, ControlRecord, FieldMapping, LiveEvent } from '@/lib/bridge-api'
+import DocumentWorkspace from './DocumentWorkspace'
 
 export type ControlView = 'preflight' | 'designer' | 'studio' | 'inbox' | 'live' | 'notifications' | 'catalog' | 'capture' | 'reconciliation' | 'sessions' | 'promotion' | 'documents' | 'adapters'
 
@@ -268,16 +269,8 @@ function Promotion({ data, run, demo, notify }: WorkspaceProps) {
   </Page>
 }
 
-function Documents({ data, run, demo, notify }: WorkspaceProps) {
-  const [selected, setSelected] = useState(data.documents[0]?.review_id || '')
-  const document = data.documents.find(item => item.review_id === selected) || data.documents[0]
-  const [fields, setFields] = useState('')
-  const [resolution, setResolution] = useState('')
-  useEffect(() => { setFields(pretty(document?.corrected_fields && Object.keys(document.corrected_fields).length ? document.corrected_fields : document?.fields)) }, [document?.review_id])
-  async function action(action: string, body: object) { try { await run(`/documents/${document.review_id}/${action}`, body, `Document ${action} action completed`) } catch (error) { notify(error instanceof Error ? error.message : String(error), 'error') } }
-  return <Page eyebrow="REVIEW / DOCUMENT AI" title="Document validation workspace" description="Correct low-confidence Docling, PaddleOCR, and VLM fields with provenance. Approval publishes a deterministic result event; rejection keeps it unpublished.">
-    <ControlNotice demo={demo} /><div className="document-layout"><aside className="route-list">{data.documents.map(item => <button key={item.review_id} className={document?.review_id === item.review_id ? 'selected' : ''} onClick={() => setSelected(item.review_id)}><FileCheck2 size={16} /><span><strong>{item.document_id}</strong><small>{item.status} · {(item.confidence * 100).toFixed(0)}% confidence</small></span><ChevronRight size={15} /></button>)}</aside><section className="control-panel">{!document ? <Empty title="No document reviews" detail="Low-confidence document results will be held here before publication." /> : <><div className="section-heading"><div><h2>{document.document_id}</h2><p>{document.source} · {document.page_count} pages · {document.engines.join(' → ')}</p></div><Pill tone={document.status}>{document.status}</Pill></div><div className="document-facts"><div><span>Confidence</span><strong>{(document.confidence * 100).toFixed(1)}%</strong></div><div><span>Source record</span><strong>{document.source_record_id || '—'}</strong></div><div><span>SHA-256</span><strong>{document.sha256 ? `${document.sha256.slice(0, 12)}…` : '—'}</strong></div></div><JsonInput label="Reviewed fields" value={fields} onChange={setFields} rows={12} /><details><summary>Extracted fields and provenance</summary><pre>{pretty({ fields: document.fields, provenance: document.provenance, source_summary: document.source_summary })}</pre></details>{['pending', 'corrected'].includes(document.status) && <><div className="row-actions"><button className="secondary-button" disabled={demo} onClick={() => void action('correct', { fields: parse(fields), actor: '' })}><Save size={15} />Save corrections</button><button className="primary-button" disabled={demo} onClick={() => void action('approve', { publish: true, actor: '' })}><Check size={15} />Approve & publish</button></div><div className="reject-row"><input aria-label="Document rejection reason" placeholder="Rejection reason" value={resolution} onChange={event => setResolution(event.target.value)} /><button className="danger-button" disabled={demo || !resolution} onClick={() => void action('reject', { resolution, actor: '' })}>Reject without publishing</button></div></>}</>}</section></div>
-  </Page>
+function Documents(props: WorkspaceProps) {
+  return <DocumentWorkspace {...props} />
 }
 
 function Adapters({ bridge, demo, notify }: WorkspaceProps) {
