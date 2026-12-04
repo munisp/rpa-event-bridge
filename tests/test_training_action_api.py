@@ -7,6 +7,7 @@ import httpx
 from legacy_bridge.api import create_api
 from legacy_bridge.models import BridgeEvent
 from test_training_actions import action_event, governed_runtime, make_pdf
+from test_workflow_activities import healthcare_steps
 
 API_KEY = "training-action-api-key"
 
@@ -152,5 +153,34 @@ async def test_action_endpoints_cover_governance_preview_execution_and_recovery(
             assert replayed.status_code == 200 and replayed.json()["status"] == "queued"
             assert replayed.json()["idempotency_key"] != second.idempotency_key
             assert (await client.get("/api/v1/control/actions/runs/unknown")).status_code == 404
+    finally:
+        await runtime.close()
+
+
+async def test_action_api_round_trips_document_and_decision_output_contract(tmp_path):
+    runtime = await governed_runtime(tmp_path, actions=True)
+    try:
+        async with await api_client(runtime) as client:
+            response = await client.post("/api/v1/control/actions/rules", json={
+                "rule_id": "api-healthcare-chain", "name": "API healthcare decision chain",
+                "event_patterns": ["record.changed"], "execution_mode": "sequential",
+                "payload_allowlist": ["client_id", "document_path", "document_type"],
+                "created_by": "developer", "steps": healthcare_steps(),
+            })
+            assert response.status_code == 200, response.text
+            saved = response.json()
+            assert saved["steps"][0]["kind"] == "document_analysis"
+            assert saved["steps"][0]["outputs"][1] == {
+                "source": "fields.admission_date", "target": "payload.clinical.admission_date",
+                "data_type": "date", "required": True, "minimum": None, "maximum": None,
+            }
+            assert saved["steps"][1]["decision_path"] == "decision"
+            assert saved["steps"][1]["allowed_decisions"] == ["allow"]
+            assert saved["steps"][1]["review_decisions"] == ["requires_review"]
+            assert saved["steps"][1]["outputs"][0]["minimum"] == 0
+            assert saved["steps"][1]["outputs"][0]["maximum"] == 365
+            rules = await client.get("/api/v1/control/actions/rules")
+            stored = next(item for item in rules.json()["items"] if item["rule_id"] == "api-healthcare-chain")
+            assert stored["steps"][1]["outputs"][0]["target"] == "payload.authorized_days"
     finally:
         await runtime.close()

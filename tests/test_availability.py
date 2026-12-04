@@ -13,10 +13,13 @@ async def test_health_metrics_and_readiness_reflect_listener_and_auth_state():
     server.start()
     port = server.server.server_address[1]
     try:
-        state.ready = True
-        state.listener_success("custom_app")
-        state.auth_status("custom_app", True)
         async with httpx.AsyncClient() as client:
+            # Warm up the client and connection before starting the short freshness window.
+            # Cold HTTP setup can otherwise exceed 0.5 seconds on constrained test hosts.
+            await client.get(f"http://127.0.0.1:{port}/live")
+            state.ready = True
+            state.listener_success("custom_app")
+            state.auth_status("custom_app", True)
             live = await client.get(f"http://127.0.0.1:{port}/live")
             ready = await client.get(f"http://127.0.0.1:{port}/ready")
             metrics = await client.get(f"http://127.0.0.1:{port}/metrics")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
@@ -406,10 +407,46 @@ class ActionCondition(BaseModel):
     value: Any = None
 
 
+_ACTION_PATH = r"^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$"
+_ACTION_SECRET_KEYS = {
+    "password", "token", "secret", "access_token", "refresh_token",
+    "client_secret", "api_key", "apikey", "authorization", "content",
+    "content_base64", "document_bytes",
+}
+
+
+class ActionOutputField(BaseModel):
+    """An explicit, typed response allowlist entry and durable RPA input mapping."""
+    source: str = Field(pattern=_ACTION_PATH, max_length=300)
+    target: str = Field(pattern=_ACTION_PATH, max_length=300)
+    data_type: Literal["string", "number", "integer", "boolean", "date", "datetime", "object", "array"] = "string"
+    required: bool = True
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @model_validator(mode="after")
+    def validate_mapping(self) -> "ActionOutputField":
+        parts = self.target.split(".")
+        if len(parts) < 2 or parts[0] != "payload":
+            raise ValueError("Action output targets must be confined to payload.*")
+        if any(part.startswith("_") for part in parts[1:]):
+            raise ValueError("Action outputs cannot target operational payload fields")
+        if any(part.casefold() in _ACTION_SECRET_KEYS or part.casefold().endswith(("_password", "_secret", "_token")) for part in parts[1:]):
+            raise ValueError("Action outputs cannot target secret-like or document-byte fields")
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("Action output minimum cannot exceed maximum")
+        if self.data_type not in {"number", "integer"} and (self.minimum is not None or self.maximum is not None):
+            raise ValueError("Action output bounds apply only to number and integer fields")
+        return self
+
+
 class ActionStep(BaseModel):
     step_id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", max_length=100)
     name: str = Field(min_length=1, max_length=200)
-    kind: Literal["email", "webhook", "oauth2_api", "slack", "teams", "route", "robot"]
+    kind: Literal[
+        "email", "webhook", "oauth2_api", "slack", "teams", "route", "robot",
+        "document_analysis", "decision_service",
+    ]
     destination: str = Field(default="", max_length=2000)
     secret_env: str = Field(default="", max_length=200)
     method: Literal["POST", "PUT", "PATCH"] = "POST"
@@ -423,10 +460,37 @@ class ActionStep(BaseModel):
     client_id_env: str = Field(default="", max_length=200)
     client_secret_env: str = Field(default="", max_length=200)
     scope: str = Field(default="", max_length=1000)
+    outputs: list[ActionOutputField] = Field(default_factory=list, max_length=50)
+    decision_path: str = Field(default="decision", pattern=_ACTION_PATH, max_length=300)
+    allowed_decisions: list[str] = Field(default_factory=lambda: ["allow"], min_length=1, max_length=20)
+    review_decisions: list[str] = Field(default_factory=lambda: ["requires_review"], max_length=20)
     timeout_seconds: float = Field(default=30, gt=0, le=3600)
     max_attempts: int = Field(default=3, ge=1, le=20)
     retry_backoff_seconds: float = Field(default=5, gt=0, le=3600)
     approval_required: bool = False
+
+    @model_validator(mode="after")
+    def validate_activity(self) -> "ActionStep":
+        targets = [output.target for output in self.outputs]
+        if len(targets) != len(set(targets)):
+            raise ValueError("Action output targets must be unique within a step")
+        if self.outputs and self.kind not in {"document_analysis", "decision_service"}:
+            raise ValueError("Typed outputs are supported only by document_analysis and decision_service")
+        if self.kind == "document_analysis" and not self.outputs:
+            raise ValueError("document_analysis requires at least one typed output mapping")
+        if self.kind == "decision_service":
+            if not self.destination and not self.secret_env:
+                raise ValueError("decision_service requires a destination or secret_env")
+            if not self.payload:
+                raise ValueError("decision_service requires an explicit payload allowlist")
+            if set(self.allowed_decisions) & set(self.review_decisions):
+                raise ValueError("Decision outcomes cannot be both allowed and review outcomes")
+            if any(not value or len(value) > 100 for value in self.allowed_decisions + self.review_decisions):
+                raise ValueError("Decision outcome names must be between 1 and 100 characters")
+            oauth_fields = (self.token_url, self.client_id_env, self.client_secret_env)
+            if any(oauth_fields) and not all(oauth_fields):
+                raise ValueError("Decision-service OAuth2 requires token_url and credential environment references")
+        return self
 
 
 class ActionRule(BaseModel):
@@ -456,6 +520,8 @@ class ActionRule(BaseModel):
                 raise ValueError(f"{step.kind} action requires a target")
             if step.kind == "oauth2_api" and not all((step.token_url, step.client_id_env, step.client_secret_env)):
                 raise ValueError("OAuth2 API actions require token_url and credential environment references")
+            if step.kind in {"document_analysis", "decision_service"} and self.execution_mode != "sequential":
+                raise ValueError("State-producing document and decision activities require sequential execution")
         return self
 
 

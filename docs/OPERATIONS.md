@@ -55,8 +55,9 @@ The design does **not** claim exactly-once UI transactions, absolute 100% uptime
 ### Event actions
 
 - Immutable, separately approved event-pattern rules with conditions and recursive payload allowlisting.
-- Email, HTTPS webhook, OAuth2 client-credentials API, Slack, Teams, existing route target, and robot target steps.
-- Sequential or parallel chains, stop-on-failure policy, sensitive-step approval, bounded retry/backoff, and timeout/status classification.
+- Email, HTTPS webhook, OAuth2 client-credentials API, Slack, Teams, existing route target, robot target, inline document-analysis, and external decision-service steps.
+- Sequential or parallel chains, stop-on-failure policy, sensitive-step and dynamic-decision approval, bounded retry/backoff, and timeout/status classification. Document/decision state producers require sequential mode.
+- Typed, bounded, atomic `payload.*` output mappings that allowlist extracted fields and decision responses for later RPA operations.
 - Durable run/step/attempt evidence, stable idempotency keys, optimistic PostgreSQL leases, stale-lease recovery, cancellation, dead letters, and deliberate replay.
 - Per-worker, per-client, and per-destination concurrency plus an isolated `actions` workload outside listener and document hot paths.
 - Exact HTTPS host allowlists, execution-time secret references, disabled redirects, recursive credential filtering, and loop prevention.
@@ -181,18 +182,22 @@ Align raw document and encoded request limits. Base64 requires approximately `4 
 
 ### Event action rollout and recovery
 
-1. Set `actions.enabled: true`, configure bounded dispatcher/concurrency/retry settings, and list every exact HTTPS destination and OAuth token host in `actions.allowed_hosts`. Keep actions disabled until rules, egress, secrets, and destination deduplication have been tested.
+1. Set `actions.enabled: true`, configure bounded dispatcher/concurrency/retry/response-size settings, and list every exact HTTPS destination and OAuth token host in `actions.allowed_hosts`. Keep actions disabled until rules, egress, secrets, and destination deduplication have been tested.
 2. Provision SMTP/STARTTLS credentials, secret destination URLs, `env:NAME` header secrets, and OAuth2 client credentials in the action workers' secrets manager. Never persist them in rule JSON, event payloads, or URLs.
-3. Create a draft from `examples/action_rule.json` through the PWA or `save_action_rule()`. Use restrictive event patterns/conditions and the smallest dotted-path payload allowlist. Raw content and common credential keys are recursively excluded.
-4. Choose `sequential` for dependencies or `parallel` for independent side effects. With sequential `stop_on_failure`, transient retries preserve downstream pending steps; permanent failure skips them. Mark sensitive steps `approval_required` and retain creator/approver separation.
-5. Dry-run matching before activation. A different approver activates the exact rule version. For canonical document fields, match `document.analyzed`; operational `document.approved` events do not carry mapped fields.
-6. Run `legacy-bridge run --config ... --workload actions` as an isolated pool, or apply `deploy/action-workers.yaml`. Background dispatch is not started by listener/document/API workloads. Multiple action replicas use revision-checked PostgreSQL leases; expired leases are recoverable.
+3. Create a draft from `examples/action_rule.json` through the PWA or `save_action_rule()`; use `examples/healthcare_decision_rule.json` for PDF → rules-service → RPA chains. Use restrictive event patterns/conditions and the smallest dotted-path payload allowlist. Raw content and common credential keys are recursively excluded. A decision service must declare an explicit request payload; it never receives the whole run context by default.
+4. Choose `sequential` for dependencies or `parallel` for independent side effects. Document-analysis and decision-service state producers require sequential mode. With sequential `stop_on_failure`, transient retries preserve downstream pending steps; permanent failure skips them. Mark sensitive steps `approval_required` and retain creator/approver separation. Configure typed output mappings atomically; numeric day calculations should have explicit minimum/maximum bounds.
+5. Dry-run matching before activation. A different approver activates the exact rule version. For standalone document automation needing canonical fields, match `document.analyzed`; operational `document.approved` events do not carry mapped fields. For an inline chain, match the originating record event and provide its document reference plus customer/document policy identifiers; `document_analysis` does not publish a second event.
+6. Run `legacy-bridge run --config ... --workload actions` as an isolated pool, or apply `deploy/action-workers.yaml`. Background dispatch is not started by listener/document/API workloads. Multiple action replicas use revision-checked PostgreSQL leases; expired leases are recoverable. Inline `document_analysis` also requires `documents.enabled: true`, the document-capable action image, and the same encrypted ReadWriteMany documents volume used by API/document workers. Size action pools for OCR/VLM/Word conversion as well as HTTP/RPA work.
 7. Inspect run and step state, attempts, HTTP status, and redacted response evidence. Timeouts/network errors, 408/425/429, and 5xx retry with bounded exponential backoff. Other 4xx and validation/configuration failures dead-letter without blind retry.
 8. Correct the destination/configuration root cause before replay. Only failed, dead-lettered, or cancelled runs can replay. Cancellation skips unfinished steps; replay creates a new run and a new idempotency scope rather than rewriting history.
 
 Action delivery is at least once. The original rule version/event identity determines the run key and each step has a stable `Idempotency-Key`; a receiving API must persist and deduplicate it. A crash after the remote commit but before the attempt is saved can repeat the call. Deliberate replay uses a new key scope, so receivers must also apply business-level replay review. Do not claim exactly-once email, UI, or external-system effects.
 
 Route/robot steps invoke an existing registered adapter directly with `_bridge_action_depth: 1`, avoiding recursive publication. Observation/enqueueing is scheduled away from publisher latency, and dispatch occurs in the action pool. Event-action records belong in the same PostgreSQL backup/restore and retention procedures as other control-plane state.
+
+For decision services, the JSON object must contain the configured string decision path. Allowed outcomes map only declared outputs and continue. Review outcomes hold before output mapping and RPA; after separate approval, the service is called again with the same idempotency key and must still return an allowed/review outcome. Rejected or unknown outcomes dead-letter permanently. Review-required document extraction registers a document review and stops before the service call. Correct and approve the document through the normal document review process or correct policy/input before deliberately replaying the action run. Successful upstream steps are reused on ordinary retries; deliberate replay creates a new run and re-executes them.
+
+The bridge does not own healthcare duration rules. The external service must authenticate the request, validate episode/customer association, calculate from its versioned rule set, deduplicate stable idempotency keys, and return bounded JSON. Use minimum `0` and a clinically approved maximum for integer `days`; never map raw response objects or unreviewed low-confidence extraction into the RPA payload.
 
 ### OIDC, RBAC, and CSRF
 
@@ -408,9 +413,9 @@ Original and preview content endpoints require viewer access and return `Cache-C
 
 - `queued`: verify an `actions` worker is running and that its `available_at` time is due. Manual dispatch is an operator action, not a substitute for worker availability.
 - `running`: inspect lease owner/expiry and attempt evidence. A live lease blocks other dispatchers; an expired lease is recoverable after worker failure.
-- `awaiting_approval`: verify the rule creator and assign a different approver. Approval releases only the held steps and records the approver.
+- `awaiting_approval`: verify the rule creator and assign a different approver. Approval releases only the held steps and records the approver. For dynamic decision review, the decision service is revalidated with the same idempotency key before outputs or RPA continue.
 - `retry_wait`: inspect the classified transient error, attempt budget, and next attempt. Later sequential steps remain pending; do not replay a run that is already making progress.
-- `dead_letter`/`failed`: correct permanent data, credentials, policy, or destination issues. Confirm receiver-side idempotency before replay, then use the operator replay action to create a new idempotency scope.
+- `dead_letter`/`failed`: correct permanent data, credentials, policy, or destination issues. For document review failures, resolve the registered document review or correct the source/policy; rejected/unknown decisions and invalid days must be resolved with the business owner/service, not bypassed. Confirm receiver-side idempotency before replay, then use the operator replay action to create a new idempotency scope.
 - `cancelled`: retained as terminal history. Replay only when the business owner explicitly wants a fresh execution attempt.
 
 Do not put payload values, destination secrets, event IDs, or record IDs into telemetry labels. Response excerpts are bounded/redacted evidence, not a general-purpose payload archive.
@@ -424,6 +429,7 @@ Do not put payload values, destination secrets, event IDs, or record IDs into te
 - Run per-client document evaluation and verify that review-required results never publish, blocking corrections fail approval, and alias drafts require separate activation.
 - Verify Training Studio held-out metrics, absent-field decisions, compatible baselines, no training-event publication, and secure sample retrieval.
 - Test action-rule approval, dry-run allowlists, HTTPS/host rejection, OAuth2/SMTP secrets, sequential and parallel behavior, sensitive approval, timeout/permanent-failure classification, stable receiver idempotency, stale leases, cancellation, and replay.
+- Run a real PDF → canonical extraction → healthcare rules → typed days → RPA test for each client policy. Prove review-required extraction blocks the service/RPA, dynamic review requires separate approval, rejected/unknown decisions stop, unmapped response fields stay out of context, and RPA retries reuse completed document/decision outputs.
 - Fail one action-worker pod during an external call and verify at-least-once recovery without duplicate ownership; prove the destination deduplicates the step idempotency key.
 - Verify API/worker repository restore together with PostgreSQL and JetStream; test encoded-intake limits through ingress, APISIX, and FastAPI.
 - Test Temporal worker failover, approval timeout, canary delay, and API restart behavior.

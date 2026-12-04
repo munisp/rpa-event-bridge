@@ -327,8 +327,14 @@ def training_action_calls(path):
     rule = {
         "rule_id": "invoice-actions", "name": "Invoice actions", "event_patterns": ["document.analyzed"],
         "payload_allowlist": ["client_id"],
-        "steps": [{"step_id": "notify", "name": "Notify", "kind": "webhook",
-                   "destination": "https://actions.example.test/hook"}],
+        "steps": [
+            {"step_id": "extract", "name": "Extract", "kind": "document_analysis",
+             "outputs": [{"source": "fields.admission_date", "target": "payload.admission_date", "data_type": "date"}]},
+            {"step_id": "calculate", "name": "Calculate", "kind": "decision_service",
+             "destination": "https://actions.example.test/hook", "payload": {"admission_date": "{{ payload.admission_date }}"},
+             "decision_path": "decision", "allowed_decisions": ["allow"], "review_decisions": ["requires_review"],
+             "outputs": [{"source": "days", "target": "payload.authorized_days", "data_type": "integer", "minimum": 0}]},
+        ],
     }
     return [
         ("create_training_sample", (str(path),), {
@@ -364,6 +370,11 @@ def assert_training_action_requests(requests, path):
     annotation = json.loads(requests[3].content)
     assert annotation["absent_fields"] == ["customer_name"] and annotation["actor"] == "operator"
     assert requests[6].url.path == "/api/v1/control/documents/training/evaluations"
+    rule = json.loads(requests[7].content)
+    assert rule["steps"][0]["outputs"][0]["data_type"] == "date"
+    assert rule["steps"][1]["review_decisions"] == ["requires_review"]
+    assert rule["steps"][1]["outputs"][0]["target"] == "payload.authorized_days"
+    assert rule["steps"][1]["outputs"][0]["minimum"] == 0
     assert requests[8].url.path == "/api/v1/control/actions/rules"
     assert requests[11].url.params["status"] == "retry_wait"
     assert requests[12].url.path == "/api/v1/control/actions/runs/run-1"

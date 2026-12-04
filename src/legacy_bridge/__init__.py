@@ -1,6 +1,6 @@
 """Legacy Event Bridge: durable bidirectional integration without native APIs."""
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 from .config import AppConfig, load_config
 from .models import BridgeEvent, Observation

@@ -11,7 +11,7 @@ These manifests separate the revenue-critical listener pool from public API traf
 - A Prometheus-compatible monitoring system, durable trace/log backends, and an alert destination staffed for critical authentication/listener alerts.
 - One encrypted ReadWriteMany `legacy-bridge-documents` volume (or an adapted object-store implementation), mounted at `/app/artifacts/documents` by both API and document-worker pods. All replicas must address the same repository so any API pod can retrieve an original or preview after another pod accepted it. Include document originals, generated previews/results, and repository references in backup, restore, retention, and failover drills. Prefetch and test document-model artifacts.
 - Optional: an HA Temporal Server reachable by the API and `temporal-worker` deployments when durable governed rollouts are enabled. Temporal is not required for event delivery, workflow approval, or direct canary/activation.
-- Optional when `actions.enabled: true`: a separate action-worker Deployment with controlled egress to exact HTTPS hosts and all referenced SMTP/OAuth2/destination secrets. External receivers must implement idempotency-key deduplication; action delivery is at least once.
+- Optional when `actions.enabled: true`: a separate action-worker Deployment with controlled egress to exact HTTPS hosts and all referenced SMTP/OAuth2/destination secrets. Inline document analysis requires the document-capable action image and the shared documents PVC. External receivers must implement idempotency-key deduplication; action delivery is at least once.
 
 ## Availability objectives
 
@@ -36,7 +36,7 @@ Start from `config/production.example.yaml`. Ensure that:
 - The application key in `BRIDGE_API_KEY` exactly matches the gateway consumer key used by SDKs and robots.
 - The API and document workers use the same `documents.repository_dir` on the shared volume. Confirm volume encryption, access modes, capacity, backup, and restore before enabling intake.
 - Request limits are aligned across the public ingress/load balancer, APISIX `client_max_body_size`, and FastAPI `api.max_request_bytes`. Base64 adds roughly one third plus JSON overhead: the example permits 45 MiB originals (`documents.max_file_bytes: 47185920`) inside 64 MiB requests. Lower every layer consistently if the deployment uses a smaller document limit.
-- If business actions are enabled, `actions.allowed_hosts` contains only exact required HTTPS hostnames, including OAuth2 token hosts. Provision referenced secrets only to action workers, configure network-policy egress, and size `worker_concurrency`, per-client/per-destination limits, attempt budgets, and leases against downstream capacity.
+- If business actions are enabled, `actions.allowed_hosts` contains only exact required HTTPS hostnames, including decision and OAuth2 token hosts. Set `actions.max_response_bytes` to the largest approved decision payload. Provision referenced secrets only to action workers, configure network-policy egress, and size `worker_concurrency`, per-client/per-destination limits, attempt budgets, and leases against downstream capacity. For inline document analysis, enable documents in the action runtime and mount the same ReadWriteMany documents PVC used by API/document workers.
 
 Create the application configuration and secret using the organization's secret-management workflow. A minimal direct Kubernetes example is:
 
@@ -89,7 +89,7 @@ The example gateway consumers intentionally share the local placeholder so appli
 
 6. Apply `listeners.yaml` and wait for both replicas to become ready.
 7. Apply `document-workers.yaml` after models and shared document storage are ready.
-8. If actions are enabled, apply `action-workers.yaml`; otherwise keep it absent. Background action dispatch runs only in this workload (or the local `all` workload), not in listener/document/API pods.
+8. If actions are enabled, apply `action-workers.yaml`; otherwise keep it absent. Background action dispatch runs only in this workload (or the local `all` workload), not in listener/document/API pods. The supplied action Deployment uses the `-documents` image and `legacy-bridge-documents` PVC so inline analysis resolves the same content-addressed references as the other workloads.
 9. Enable synthetic transactions and alerts, then test pod deletion, node loss, NATS failover, PostgreSQL failover, gateway rollout, collector loss, robot/action-lease recovery, and legacy-session expiry.
 10. Test each platform's open/half-open/closed circuit transitions under load, verify that open-circuit deferrals do not exhaust delivery attempts, and check exact ledger counts against a known event batch.
 11. Exercise workflow draft → replay validation → approval → canary → activation and rollback using non-revenue records before allowing a new UI version near production traffic.
@@ -105,7 +105,7 @@ For document intelligence, submit real PDF, DOCX, and DOC samples through the wo
 
 For Training Studio, upload representative training and disjoint evaluation samples, confirm expected values and absent fields, accept/reject aliases, and build a draft profile. Verify that training/evaluation publishes no business events, held-out scoring reprocesses originals under the candidate, incompatible clients/document types/baselines are rejected, all five summary metrics render, and a separate approver controls activation. Test secure sample-content retrieval through every API replica.
 
-For Event actions, dry-run matching and payload allowlists before activation. Exercise email, webhook/OAuth2, route, and robot steps as applicable; sequential retry/permanent failure, parallel execution, approval separation, concurrency bounds, dead letters, cancellation, and replay. Kill one action worker after a test receiver commits but before acknowledgement and verify lease recovery plus receiver-side `Idempotency-Key` deduplication. Confirm listener/document/API pods do not run background action dispatch.
+For Event actions, dry-run matching and payload allowlists before activation. Exercise email, webhook/OAuth2, route, robot, document-analysis, and decision-service steps as applicable; typed output/range validation, decision review, sequential retry/permanent failure, parallel execution, approval separation, concurrency bounds, dead letters, cancellation, and replay. Kill one action worker after a test receiver commits but before acknowledgement and verify lease recovery plus receiver-side `Idempotency-Key` deduplication. Confirm listener/document/API pods do not run background action dispatch.
 
 ## Gateway exposure
 

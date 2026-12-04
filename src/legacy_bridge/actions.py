@@ -22,6 +22,7 @@ from .control_models import (
     ActionStepRun, LiveEvent,
 )
 from .models import BridgeEvent, utc_now
+from .workflow_activities import ActivityResult, WorkflowActivityMixin
 
 log = logging.getLogger(__name__)
 _FORBIDDEN_PAYLOAD_KEYS = {
@@ -97,7 +98,7 @@ def _redact(value: str, limit: int = 2000) -> str:
     return _SECRET_PATTERN.sub(lambda match: (match.group(1) or match.group(2) or "") + "[redacted]", value)[:limit]
 
 
-class EventActionMixin:
+class EventActionMixin(WorkflowActivityMixin):
     """Versioned business actions with durable, at-least-once execution evidence."""
 
     def _action_semaphores(self) -> tuple[asyncio.Semaphore, dict[str, asyncio.Semaphore], dict[str, asyncio.Semaphore]]:
@@ -403,15 +404,24 @@ class EventActionMixin:
             destination = step.destination or step.target
             destination_slot = await self._action_slot("destination", destination, self.runtime.config.actions.per_destination_concurrency)
             async with worker_slots, client_slot, destination_slot:
-                response = await asyncio.wait_for(self._perform_action(run, step, idempotency_key), timeout=step.timeout_seconds + 1)
-            if isinstance(response, tuple):
+                response = await asyncio.wait_for(
+                    self._perform_action(run, step, idempotency_key, state),
+                    timeout=step.timeout_seconds + 1,
+                )
+            if isinstance(response, ActivityResult):
+                status_code, excerpt, detail = response.status_code, response.excerpt, response.detail
+            elif isinstance(response, tuple):
                 status_code, excerpt = response
             outcome = "succeeded"
-            state.status = "succeeded"
-            state.detail = "Completed"
+            if isinstance(response, ActivityResult) and response.awaiting_approval:
+                state.status = "awaiting_approval"
+            else:
+                state.status = "succeeded"
+            state.detail = detail or "Completed"
         except Exception as exc:
             detail = _redact(str(exc))
             status_code = getattr(exc, "response_status", None)
+            excerpt = getattr(exc, "response_excerpt", "")
             retryable = isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.NetworkError))
             retryable = retryable or bool(status_code and (status_code in {408, 425, 429} or status_code >= 500))
             if retryable and state.attempts < min(step.max_attempts, self.runtime.config.actions.max_step_attempts):
@@ -431,14 +441,18 @@ class EventActionMixin:
             ))
             state.evidence = state.evidence[-100:]
 
-    async def _perform_action(self, run: ActionRun, step: ActionStep, idempotency_key: str) -> tuple[int, str] | None:
+    async def _perform_action(
+        self, run: ActionRun, step: ActionStep, idempotency_key: str, state: ActionStepRun,
+    ) -> ActivityResult | tuple[int, str] | None:
         if step.kind == "email":
             await asyncio.to_thread(self._send_action_email, run, step)
             return None
         if step.kind in {"route", "robot"}:
             await self._run_target_action(run, step)
             return None
-        return await self._send_http_action(run, step, idempotency_key)
+        if step.kind == "document_analysis":
+            return await self._analyze_document_activity(run, step)
+        return await self._send_http_action(run, step, idempotency_key, state)
 
     def _action_url(self, value: str) -> str:
         parsed = urlparse(value)
@@ -465,7 +479,9 @@ class EventActionMixin:
             return "" if resolved is None else str(resolved)
         return re.sub(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}", replace, value)
 
-    async def _send_http_action(self, run: ActionRun, step: ActionStep, idempotency_key: str) -> tuple[int, str]:
+    async def _send_http_action(
+        self, run: ActionRun, step: ActionStep, idempotency_key: str, state: ActionStepRun,
+    ) -> ActivityResult | tuple[int, str]:
         destination = os.environ.get(step.secret_env, "") if step.secret_env else step.destination
         if not destination:
             raise RuntimeError(f"Action destination secret {step.secret_env} is unavailable")
@@ -478,7 +494,7 @@ class EventActionMixin:
                 if not headers[name]:
                     raise RuntimeError(f"Action header secret {env_name} is unavailable")
         headers["Idempotency-Key"] = idempotency_key
-        if step.kind == "oauth2_api":
+        if step.kind == "oauth2_api" or (step.kind == "decision_service" and step.token_url):
             token_url = self._action_url(step.token_url)
             client_id = os.environ.get(step.client_id_env, "")
             secret = os.environ.get(step.client_secret_env, "")
@@ -502,11 +518,18 @@ class EventActionMixin:
             body = step.payload and self._render(step.payload, run.event_context) or {"text": self._render(step.body or step.subject, run.event_context)}
         async with httpx.AsyncClient(timeout=step.timeout_seconds, follow_redirects=False) as client:
             response = await client.request(step.method, url, json=body, headers=headers)
+            content = getattr(response, "content", None)
+            response_size = len(content) if content is not None else len(response.text.encode("utf-8"))
+            if response_size > self.runtime.config.actions.max_response_bytes:
+                raise ValueError("Action response exceeds the configured size limit")
             excerpt = response.text[:2000]
             if response.status_code >= 400:
                 error = httpx.HTTPStatusError(f"Action endpoint returned HTTP {response.status_code}", request=response.request, response=response)
                 error.response_status = response.status_code
+                error.response_excerpt = excerpt
                 raise error
+            if step.kind == "decision_service":
+                return self._decision_service_response(run, step, state, response, excerpt)
             return response.status_code, excerpt
 
     def _send_action_email(self, run: ActionRun, step: ActionStep) -> None:

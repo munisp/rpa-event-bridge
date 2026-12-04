@@ -407,6 +407,7 @@ class ActionConfig(BaseModel):
     per_destination_concurrency: int = Field(default=2, ge=1, le=100)
     max_step_attempts: int = Field(default=10, ge=1, le=20)
     max_backoff_seconds: float = Field(default=300, gt=0, le=86400)
+    max_response_bytes: int = Field(default=262144, ge=1024, le=1048576)
     allowed_hosts: list[str] = Field(default_factory=list)
 
 

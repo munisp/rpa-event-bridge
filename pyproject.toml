@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "legacy-event-bridge"
-version = "3.2.0"
+version = "3.3.0"
 description = "Open-source, bidirectional, event-driven integration for legacy web applications"
 readme = "README.md"
 requires-python = ">=3.11"

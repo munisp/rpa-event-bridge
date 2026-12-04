@@ -21,19 +21,22 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: actions
-          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.2.0
+          # Document-capable image is required for inline document_analysis activities.
+          image: ghcr.io/YOUR_ORG/legacy-event-bridge:3.3.0-documents
           args: ["run", "--config", "/config/production.yaml", "--workload", "actions"]
           ports: [{name: health, containerPort: 8080}]
           envFrom: [{secretRef: {name: legacy-bridge-secrets}}]
           volumeMounts:
             - {name: config, mountPath: /config, readOnly: true}
+            # Same encrypted ReadWriteMany repository as API and document workers.
+            - {name: documents, mountPath: /app/artifacts/documents}
           resources:
-            requests: {cpu: 250m, memory: 512Mi}
-            limits: {cpu: "2", memory: 2Gi}
+            requests: {cpu: "1", memory: 4Gi}
+            limits: {cpu: "6", memory: 20Gi}
           startupProbe:
             httpGet: {path: /live, port: health}
             periodSeconds: 5
-            failureThreshold: 60
+            failureThreshold: 120
           readinessProbe:
             httpGet: {path: /ready, port: health}
             periodSeconds: 10
@@ -45,6 +48,8 @@ spec:
       volumes:
         - name: config
           configMap: {name: legacy-bridge-config}
+        - name: documents
+          persistentVolumeClaim: {claimName: legacy-bridge-documents}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

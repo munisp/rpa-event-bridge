@@ -107,15 +107,20 @@ async def test_migrations_and_postgres_control_store_round_trip(tmp_path):
         assert completed.status == "completed" and completed.completed_at is not None
         assert any(item.job_id == job.job_id for item in await service.list_document_jobs())
 
+        # The dispatcher intentionally scans the shared queue. Remove runs left by
+        # earlier invocations of this integration test so only this probe can be leased.
+        for stale_run in await control.list("action_run", limit=10000):
+            await control.delete("action_run", stale_run["run_id"])
+
         rule = await service.save_action_rule("developer", **{
             "rule_id": f"postgres-actions-{suffix}", "name": "PostgreSQL action lease",
-            "event_patterns": ["document.approved"], "payload_allowlist": ["client_id"],
+            "event_patterns": [f"document.approved.{suffix}"], "payload_allowlist": ["client_id"],
             "steps": [{"step_id": "notify", "name": "Notify", "kind": "webhook",
                        "destination": "https://actions.example.test/hook"}],
         })
         await service.activate_action_rule(rule.rule_id, "approver")
         action_event = BridgeEvent(
-            event_id=f"action-event-{suffix}", event_type="document.approved", origin="custom_app",
+            event_id=f"action-event-{suffix}", event_type=f"document.approved.{suffix}", origin="custom_app",
             source_record_id=record_id, source_version="2", payload={"client_id": profile.client_id},
         )
         action_run = (await service.enqueue_actions(service._bridge_context(action_event)))[0]

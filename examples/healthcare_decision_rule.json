@@ -1,0 +1,72 @@
+{
+  "rule_id": "healthcare-stay-authorization",
+  "name": "Extract clinical stay and calculate authorized days",
+  "event_patterns": ["record.changed"],
+  "conditions": [
+    {"path": "payload.client_id", "operator": "eq", "value": "acme"},
+    {"path": "payload.document_type", "operator": "eq", "value": "clinical_stay"}
+  ],
+  "payload_allowlist": [
+    "client_id",
+    "document_type",
+    "document_id",
+    "document_ref",
+    "schema_id",
+    "schema_version",
+    "profile_id",
+    "profile_version"
+  ],
+  "execution_mode": "sequential",
+  "stop_on_failure": true,
+  "created_by": "integration-developer",
+  "steps": [
+    {
+      "step_id": "extract-stay",
+      "name": "Extract canonical inpatient-stay fields",
+      "kind": "document_analysis",
+      "outputs": [
+        {"source": "fields.patient_reference", "target": "payload.patient_reference", "data_type": "string", "required": true},
+        {"source": "fields.admission_date", "target": "payload.clinical.admission_date", "data_type": "date", "required": true},
+        {"source": "fields.discharge_date", "target": "payload.clinical.discharge_date", "data_type": "date", "required": true}
+      ],
+      "timeout_seconds": 300,
+      "max_attempts": 3,
+      "retry_backoff_seconds": 5
+    },
+    {
+      "step_id": "calculate-days",
+      "name": "Calculate days with the versioned healthcare rules service",
+      "kind": "decision_service",
+      "secret_env": "HEALTHCARE_RULES_URL",
+      "token_url": "https://auth.example.com/oauth/token",
+      "client_id_env": "HEALTHCARE_RULES_CLIENT_ID",
+      "client_secret_env": "HEALTHCARE_RULES_CLIENT_SECRET",
+      "scope": "healthcare.days.calculate",
+      "payload": {
+        "patient_reference": "{{ payload.patient_reference }}",
+        "admission_date": "{{ payload.clinical.admission_date }}",
+        "discharge_date": "{{ payload.clinical.discharge_date }}"
+      },
+      "decision_path": "decision",
+      "allowed_decisions": ["allow"],
+      "review_decisions": ["requires_review"],
+      "outputs": [
+        {"source": "days", "target": "payload.authorized_days", "data_type": "integer", "required": true, "minimum": 0, "maximum": 365},
+        {"source": "rule_set_version", "target": "payload.decision.rule_set_version", "data_type": "string", "required": true}
+      ],
+      "timeout_seconds": 30,
+      "max_attempts": 5,
+      "retry_backoff_seconds": 5
+    },
+    {
+      "step_id": "continue-rpa",
+      "name": "Continue legacy authorization RPA with authorized days",
+      "kind": "route",
+      "target": "custom_app",
+      "operation": "authorize_stay",
+      "timeout_seconds": 120,
+      "max_attempts": 3,
+      "retry_backoff_seconds": 5
+    }
+  ]
+}

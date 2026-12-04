@@ -38,7 +38,7 @@ Open-source, bidirectional synchronization between a custom web application and 
 - Bounded-rate bulk dead-letter replay and complete synchronous/asynchronous workflow SDKs.
 - Installable Bridge Control PWA for guided setup, platform/circuit operations, workflow governance, and recovery.
 - Document Training Studio for representative samples, reviewer-confirmed values and absent fields, alias decisions, immutable profile drafts, held-out evaluation, and regression comparison.
-- Durable Event Action Engine for governed email, HTTPS webhook, OAuth2 API, Slack, Teams, route, and robot chains with approvals, bounded retries, evidence, dead letters, and replay.
+- Durable Event Action Engine for governed email, HTTPS webhook, OAuth2 API, Slack, Teams, route, robot, inline document-analysis, and external decision-service chains with typed outputs, approvals, bounded retries, evidence, dead letters, and replay.
 - Optional Temporal durable, human-approval-gated rollout orchestration outside the event hot path.
 
 ## v3 control plane
@@ -60,6 +60,7 @@ The installable PWA and synchronous/asynchronous SDKs now cover the complete ope
 13. Canonical document schemas, governed client terminology, evidence-level validation/review, correction-created profile drafts, and approval-gated publication.
 14. Shared durable jobs for OpenRPA, UiPath Orchestrator, Automation Anywhere Control Room, desktop/virtual applications, mainframes, and packaged applications.
 15. Governed document training with explicit reviewer decisions, held-out metrics, regression baselines, and separate production activation; this is extraction-policy learning, not automatic model-weight training.
+16. Durable mid-workflow document and decision activities: extract canonical PDF/Word fields, call an external versioned rules service with an explicit payload, validate typed results such as non-negative integer days, and resume RPA without repeating completed upstream steps.
 16. Versioned business-action rules with safe payload allowlists, sequential/parallel chains, sensitive-step approval, optimistic PostgreSQL leases, per-client/destination concurrency, and durable attempt evidence.
 
 See [docs/OPERATIONS.md](docs/OPERATIONS.md) for security boundaries and operating procedures. `config/production.example.yaml`, `config/synthetic.yaml`, `examples/debezium-http-sink.json`, and `examples/robots/vendor_worker.py` provide deployable starting points.
@@ -632,16 +633,45 @@ Event actions run **business automation** after matching bridge events. They are
 
 A versioned rule contains event patterns, optional conditions, a dotted-path payload allowlist, and one or more steps. Conditions support `eq`, `ne`, `in`, `contains`, `exists`, `gt`, `gte`, `lt`, `lte`, and wildcard `matches`. Only the latest active version of each rule enqueues work. Saving creates an immutable draft; activation requires a different approver and retires the previously active version.
 
-Step kinds are `email`, `webhook`, `oauth2_api`, `slack`, `teams`, `route`, and `robot`. Templates use bounded dotted lookups such as `{{ payload.fields.invoice_number }}` rather than executable expressions. The durable run retains event metadata and only allowlisted payload paths. Raw content and common credential keys are excluded, including nested secret/token/password fields.
+Step kinds are `email`, `webhook`, `oauth2_api`, `slack`, `teams`, `route`, `robot`, `document_analysis`, and `decision_service`. Templates use bounded dotted lookups such as `{{ payload.fields.invoice_number }}` rather than executable expressions. The durable run retains event metadata and only allowlisted payload paths. Raw content and common credential keys are excluded, including nested secret/token/password fields.
 
 For document automation that needs canonical extracted fields, trigger on the configured result event—normally `document.analyzed`. The operational `document.approved` live event deliberately contains review metadata, not the mapped business payload. Route and robot steps call the registered target adapter directly and set `_bridge_action_depth: 1`; they do not recursively publish another bridge event.
+
+### Mid-workflow PDF extraction and external healthcare decisions
+
+Use a **sequential** chain when an RPA journey reaches a document and a later screen needs a governed calculation:
+
+1. An optional route/robot step reaches the document or records its reference. The trigger payload carries `document_ref`, a confined `document_path`, or an authenticated HTTPS `document_url`, plus `client_id`, `document_type`, and optional exact schema/profile versions. The original `source_record_id` remains the customer/episode association; the bridge never guesses it from document text.
+2. `document_analysis` resolves the same active canonical schema and customer mapping profile used by normal document intake. It reuses the document fetcher, content-addressed repository, pipeline, and worker/client concurrency limits inside the isolated action workload. It does not publish another business event.
+3. Typed outputs map approved canonical values into safe `payload.*` paths—for example `fields.admission_date` to `payload.clinical.admission_date`. If extraction is invalid or review-required, the run stops, registers the normal document-review task, and never calls the rules service or subsequent RPA step.
+4. `decision_service` sends only its explicit JSON `payload`. Healthcare rules, clinical logic, and rule-set versioning remain in the external service; they are not embedded in the bridge. HTTPS, exact host allowlisting, secret environment references, OAuth2, stable idempotency, response-size limits, and existing retry classification apply.
+5. The response must be a JSON object with a string outcome at `decision_path` (default `decision`). `allowed_decisions` continue, `review_decisions` wait for a different approver, and rejected or unknown outcomes permanently stop the chain. After approval, the service is called again with the same step idempotency key so its current decision can be revalidated; approval is not a blanket bypass.
+6. The response `outputs` are both the response allowlist and the RPA input mapping. Unmapped fields never enter durable event context. Values are validated atomically as string, finite number, integer, boolean, ISO date, timezone-aware datetime, object, or array, with optional numeric bounds. Secret-like, raw-document, operational, and non-`payload.*` targets are rejected.
+7. A later route/robot operation reads mapped values normally—for example a Playwright fill value of `{{ payload.authorized_days }}`. Completed document/decision steps are skipped on later retries, so an RPA retry reuses the persisted days calculation. A process crash before the success record can still repeat an external side effect under at-least-once semantics; receivers must deduplicate the stable `Idempotency-Key`.
+
+A minimal external response is:
+
+```json
+{"decision":"allow","days":4,"rule_set_version":"hc-2026.11"}
+```
+
+With this output mapping, only the calculation and rule lineage are retained:
+
+```json
+[
+  {"source":"days","target":"payload.authorized_days","data_type":"integer","required":true,"minimum":0,"maximum":365},
+  {"source":"rule_set_version","target":"payload.decision.rule_set_version","data_type":"string","required":true}
+]
+```
+
+Start from `examples/healthcare_decision_rule.json` and its zero-side-effect preview in `examples/sdk_healthcare_workflow.py`. The external service must implement the healthcare calculation, authenticate the bridge, validate the episode, deduplicate retries, and return its own rule-set version. The bridge orchestrates and validates; it does not make an independent clinical determination.
 
 ### Chains, retries, approvals, and recovery
 
 - `sequential` chains execute in order. With `stop_on_failure: true`, a transient retry leaves later steps pending; only permanent failure/dead letter skips them. With it disabled, independent later work can continue.
-- `parallel` chains run due steps together, bounded by worker, client, and destination semaphores.
+- `parallel` chains run due steps together, bounded by worker, client, and destination semaphores. State-producing `document_analysis` and `decision_service` steps are rejected in parallel mode.
 - Timeouts, network errors, HTTP 408/425/429, and 5xx responses are retryable with bounded exponential backoff. Other 4xx responses and configuration/validation errors are permanent.
-- Sensitive steps wait in `awaiting_approval`; the rule creator cannot approve their own sensitive execution.
+- Sensitive steps and dynamic decision review outcomes wait in `awaiting_approval`; the rule creator cannot approve their own sensitive execution. Outputs are not mapped until a review outcome is approved and revalidated.
 - Every attempt records timestamps, outcome, stable step idempotency key, optional HTTP status, and bounded redacted response evidence.
 - Operators can cancel unfinished runs and replay only failed, dead-lettered, or cancelled runs. Replay deliberately creates a new run and idempotency scope.
 
@@ -662,7 +692,8 @@ actions:
   per_destination_concurrency: 2
   max_step_attempts: 10
   max_backoff_seconds: 300
-  allowed_hosts: [erp.example.com, auth.example.com, hooks.slack.com]
+  max_response_bytes: 262144
+  allowed_hosts: [erp.example.com, auth.example.com, hooks.slack.com, rules.example.com]
 ```
 
 ```bash
@@ -673,7 +704,7 @@ Use `deploy/action-workers.yaml` for an isolated two-replica pool. Background di
 
 All HTTP destinations and OAuth2 token endpoints require HTTPS, exact `actions.allowed_hosts` hostname membership, no URL-embedded credentials, and no redirects. Use `secret_env` for secret destination URLs, `env:NAME` for secret header values, and client ID/secret environment references for OAuth2. Tokens and secret destinations are resolved only at execution and are not persisted in run evidence. Email uses the configured SMTP/STARTTLS account. Keep all values in the action workers' secrets manager and grant only required network egress.
 
-Start from `examples/action_rule.json` and `examples/sdk_actions.py`. The sync/async SDK supports rule save/list/activation, dry-run preview, run list/get, manual dispatch, approval, replay, and cancellation. The PWA's **Event actions** workspace provides the same operating flow with a visual chain editor and attempt timeline.
+Start from `examples/action_rule.json` and `examples/sdk_actions.py`; for the healthcare chain use `examples/healthcare_decision_rule.json` and `examples/sdk_healthcare_workflow.py`. The sync/async SDK supports rule save/list/activation, dry-run preview, run list/get, manual dispatch, approval, replay, and cancellation. The PWA's **Event actions** workspace provides the same operating flow with a visual chain editor, typed output mappings, decision policies, and attempt timeline.
 
 ## Legacy authentication
 

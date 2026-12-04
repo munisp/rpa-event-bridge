@@ -60,6 +60,8 @@ actions:
   per_destination_concurrency: 2
   max_step_attempts: 10
   max_backoff_seconds: 300
+  # Decision responses must be JSON objects no larger than this after download.
+  max_response_bytes: 262144
   # Exact HTTPS hostnames only; do not use wildcard suffix matching.
   allowed_hosts: []
 preflight:
