@@ -433,8 +433,10 @@ class RecorderManager:
                     await self._close(session)
 
 
-def create_recorder_router(runtime: Any, access: Any, workflows: Any) -> APIRouter:
-    router = APIRouter()
+def create_recorder_router(runtime: Any, access: Any, workflows: Any, router: Any = None) -> Any:
+    # Pass the FastAPI app as `router` to register the routes on it directly: FastAPI 0.141's
+    # include_router adds an _IncludedRouter entry that OpenTelemetry's route lookup cannot read (500).
+    router = router if router is not None else APIRouter()
     manager = RecorderManager(runtime, workflows)
     record_roles = Depends(access.require("developer"))
 
