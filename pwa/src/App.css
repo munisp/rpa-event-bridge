@@ -1145,3 +1145,13 @@ details pre { max-height: 280px; margin: 0; padding: 16px 20px; overflow: auto; 
 .wf-value, .wf-meta { margin-top: 3px !important; color: var(--muted, #64748b); font-size: 12px !important; }
 .wf-value code { font-size: 12px; }
 .wf-tag { display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 4px; font: 600 10px var(--font-mono, monospace); text-transform: uppercase; background: var(--surface-2, #f1f5f9); }
+.rec-body.wide { grid-template-columns: minmax(0, 1fr); }
+.rec-body.wide .rec-steps { display: none; }
+.rec-body.wide .rec-screen img { max-width: none; }
+.rec-screen img { image-rendering: auto; }
+.wf-video { margin: 0 22px 16px; }
+.wf-video h3 { margin: 0 0 10px; font-size: 13px; }
+.wf-video figure { margin: 0 0 10px; }
+.wf-video figcaption { font-size: 12px; color: var(--muted, #64748b); margin-bottom: 4px; }
+.wf-video video { display: block; width: 100%; border-radius: 8px; background: #000; }
+.wf-video-note { margin: 0 22px 14px; font-size: 12px; color: var(--muted, #64748b); }

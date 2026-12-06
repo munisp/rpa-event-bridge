@@ -388,6 +388,7 @@ function Workflows({ data, actor, action, demo, client }: { data: BridgeData; ac
     {selected && <Modal title={`${selected.platform}/${selected.name} · v${selected.version}`} onClose={() => setSelected(null)}>
       <div className="workflow-modal-status"><Badge tone={selected.status === 'active' ? 'green' : 'cyan'}>{statusLabels[selected.status]}</Badge><span>{selected.steps.length} actions · {selected.verify.length} verification steps</span></div>
       <dl className="detail-grid"><div><dt>Created by</dt><dd>{selected.created_by}</dd></div><div><dt>Approved by</dt><dd>{selected.approved_by || 'Pending approval'}</dd></div><div><dt>Successful replays</dt><dd>{selected.successful_replays}/{selected.required_successful_replays}</dd></div><div><dt>Replay failures</dt><dd>{selected.replay_failures}</dd></div></dl>
+      {client && !demo && <WorkflowVideo client={client} workflowId={selected.workflow_id} />}
       <WorkflowSteps steps={selected.steps} verify={selected.verify} />
       {selected.last_replay_error && <div className="error-detail"><span>Last replay error</span><code>{selected.last_replay_error}</code></div>}
       {selected.status === 'draft' && <div className="evidence-actions"><p>Record evidence from an isolated replay. A failed replay resets consecutive successes and revokes approval.</p><div><button className="secondary-button" onClick={() => void action(`/api/v1/workflows/${selected.workflow_id}/replay-evidence`, { successful: false, detail: 'Operator-recorded failed replay' }, 'Failed replay recorded')}><CircleAlert size={15} />Record failure</button><button className="primary-button" onClick={() => void action(`/api/v1/workflows/${selected.workflow_id}/replay-evidence`, { successful: true, detail: 'Operator-confirmed isolated replay' }, 'Successful replay recorded')}><Check size={15} />Record success</button></div></div>}
@@ -630,4 +631,31 @@ function WorkflowSteps({ steps, verify }: { steps: Record<string, unknown>[]; ve
       </li>
     })}
   </ol></section>
+}
+
+/** The film of the recording session, kept with the workflow (one video per browser tab used). */
+function WorkflowVideo({ client, workflowId }: { client: BridgeClient; workflowId: string }) {
+  const [urls, setUrls] = useState<string[] | null>(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let cancelled = false
+    const made: string[] = []
+    ;(async () => {
+      try {
+        const list = await client.request<{ videos: Array<{ part: number }> }>(`/api/v1/recorder/videos/${workflowId}`)
+        for (const video of list.videos) {
+          const blob = await client.blob(`/api/v1/recorder/videos/${workflowId}/${video.part}`)
+          if (blob) made.push(URL.createObjectURL(blob))
+        }
+        if (!cancelled) setUrls([...made])
+      } catch (exc) { if (!cancelled) setError(exc instanceof Error ? exc.message : String(exc)) }
+    })()
+    return () => { cancelled = true; made.forEach(url => URL.revokeObjectURL(url)) }
+  }, [client, workflowId])
+  if (error) return <p className="wf-video-note">Video could not be loaded ({error}).</p>
+  if (urls === null) return <p className="wf-video-note">Loading the recording video…</p>
+  if (!urls.length) return <p className="wf-video-note">No video for this workflow (only recordings made with “Record in browser” since 6 Dec are filmed).</p>
+  return <section className="wf-video" aria-label="Recording video"><h3>Recording</h3>
+    {urls.map((url, index) => <figure key={url}>{urls.length > 1 && <figcaption>{index === 0 ? 'Main tab' : `Tab ${index + 1}`}</figcaption>}
+      <video src={url} controls preload="metadata" playsInline /></figure>)}</section>
 }

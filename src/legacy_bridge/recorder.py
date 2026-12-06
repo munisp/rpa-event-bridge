@@ -15,6 +15,7 @@ import contextlib
 import hmac
 import logging
 import re
+import shutil
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import json
@@ -35,6 +37,15 @@ VIEWPORT = {"width": 1280, "height": 800}
 MAX_SESSIONS = 2
 IDLE_SECONDS = 15 * 60
 SESSION_DIR = Path("artifacts") / "recordings"
+# Live view: draw at 2x so text stays sharp on high-density screens; JPEG quality high enough for small text.
+SCALE = 2
+FRAME_QUALITY = 85
+# Each recording is also filmed; the video is kept with the saved workflow (newest MAX_VIDEOS kept).
+VIDEO_DIR = SESSION_DIR / "videos"
+VIDEO_TMP = Path("/tmp/rpa-recorder-video")
+VIDEO_SIZE = {"width": 1600, "height": 1000}
+MAX_VIDEOS = 50
+_WORKFLOW_ID = re.compile(r"^[0-9a-f-]{32,36}$")
 # Apps first recorded in the console (not in the config file) are kept here and loaded at start-up.
 PLATFORMS_FILE = SESSION_DIR / "platforms.json"
 APP_NAME = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
@@ -243,6 +254,7 @@ class RecorderSession:
     page: Any = None
     cdp: Any = None
     closed: bool = False
+    video_pages: list[Any] = field(default_factory=list)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -333,7 +345,9 @@ class RecorderManager:
             session.browser = await session.playwright.chromium.launch(headless=True)
             state = self.session_path(body.platform)
             session.context = await session.browser.new_context(
-                viewport=VIEWPORT, storage_state=str(state) if body.reuse_session and state.exists() else None,
+                viewport=VIEWPORT, device_scale_factor=SCALE,
+                storage_state=str(state) if body.reuse_session and state.exists() else None,
+                record_video_dir=str(VIDEO_TMP / session.session_id), record_video_size=VIDEO_SIZE,
             )
             await session.context.expose_binding("__rpaRecord", lambda source, msg: self._captured(session, source, msg))
             await session.context.add_init_script(CAPTURE_SCRIPT)
@@ -360,12 +374,15 @@ class RecorderManager:
             with contextlib.suppress(Exception):
                 await session.cdp.send("Page.stopScreencast")
         session.page = page
+        if page not in session.video_pages:
+            session.video_pages.append(page)
         page.on("close", lambda _: asyncio.ensure_future(self._page_closed(session, page)))
         page.on("framenavigated", lambda frame: asyncio.ensure_future(self._broadcast(session, {"type": "url", "url": page.url})) if frame == page.main_frame else None)
         session.cdp = await session.context.new_cdp_session(page)
         session.cdp.on("Page.screencastFrame", lambda params: asyncio.ensure_future(self._frame(session, params)))
         await session.cdp.send("Page.startScreencast", {
-            "format": "jpeg", "quality": 60, "maxWidth": VIEWPORT["width"], "maxHeight": VIEWPORT["height"], "everyNthFrame": 1,
+            "format": "jpeg", "quality": FRAME_QUALITY, "maxWidth": VIEWPORT["width"] * SCALE,
+            "maxHeight": VIEWPORT["height"] * SCALE, "everyNthFrame": 1,
         })
 
     async def _page_closed(self, session: RecorderSession, page: Any) -> None:
@@ -468,24 +485,43 @@ class RecorderManager:
         await self.runtime.store.audit("workflow", workflow.workflow_id, "recorded_in_console", {
             "platform": session.platform, "name": session.name, "steps": len(kept), "session_saved": bool(saved_state),
         })
-        await self._close(session)
-        return {"workflow": workflow.model_dump(mode="json"), "session_state": saved_state}
+        videos = await self._close(session, keep_video_as=workflow.workflow_id)
+        return {"workflow": workflow.model_dump(mode="json"), "session_state": saved_state, "videos": videos}
 
     async def cancel(self, session: RecorderSession) -> None:
         await self._close(session)
 
-    async def _close(self, session: RecorderSession) -> None:
+    async def _close(self, session: RecorderSession, keep_video_as: str | None = None) -> int:
+        """Close the browser. With keep_video_as, keep the film of each page as <id>.webm, <id>_tab2.webm, ...
+        Returns how many videos were kept."""
         session.closed = True
         await self._broadcast(session, {"type": "closed"})
         for ws in list(session.subscribers):
             with contextlib.suppress(Exception):
                 await ws.close()
         session.subscribers.clear()
+        if session.context is not None:   # closing the context finishes the video files
+            with contextlib.suppress(Exception):
+                await session.context.close()
+        kept = 0
+        if keep_video_as:
+            VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+            for number, page in enumerate(session.video_pages, start=1):
+                target = VIDEO_DIR / (f"{keep_video_as}.webm" if number == 1 else f"{keep_video_as}_tab{number}.webm")
+                try:
+                    if page.video is not None:
+                        await page.video.save_as(str(target))
+                        kept += 1
+                except Exception as exc:  # noqa: BLE001 - a lost video must not lose the workflow
+                    log.warning("Could not keep video %s: %s", target.name, exc)
+            prune_videos()
         for obj, method in ((session.browser, "close"), (session.playwright, "stop")):
             if obj is not None:
                 with contextlib.suppress(Exception):
                     await getattr(obj, method)()
+        shutil.rmtree(VIDEO_TMP / session.session_id, ignore_errors=True)
         self.sessions.pop(session.session_id, None)
+        return kept
 
     async def _reap(self) -> None:
         while self.sessions:
@@ -494,6 +530,32 @@ class RecorderManager:
                 if time.time() - session.last_activity > IDLE_SECONDS:
                     log.info("Closing idle recording %s", session.session_id)
                     await self._close(session)
+
+
+def prune_videos(directory: Path = VIDEO_DIR, keep: int = MAX_VIDEOS) -> int:
+    """Delete all but the newest `keep` recordings (a recording's extra-tab videos count with it)."""
+    if not directory.exists():
+        return 0
+    groups: dict[str, list[Path]] = {}
+    for file in directory.glob("*.webm"):
+        groups.setdefault(re.sub(r"_tab\d+$", "", file.stem), []).append(file)
+    ordered = sorted(groups.values(), key=lambda files: max(f.stat().st_mtime for f in files), reverse=True)
+    removed = 0
+    for files in ordered[keep:]:
+        for file in files:
+            with contextlib.suppress(OSError):
+                file.unlink()
+                removed += 1
+    return removed
+
+
+def workflow_videos(workflow_id: str, directory: Path = VIDEO_DIR) -> list[Path]:
+    if not _WORKFLOW_ID.match(workflow_id):
+        return []
+    first = directory / f"{workflow_id}.webm"
+    extra = [f for f in directory.glob(f"{workflow_id}_tab*.webm") if f.stem.rsplit("_tab", 1)[1].isdigit()]
+    extra.sort(key=lambda f: int(f.stem.rsplit("_tab", 1)[1]))
+    return ([first] if first.exists() else []) + extra
 
 
 def create_recorder_router(runtime: Any, access: Any, workflows: Any, router: Any = None) -> Any:
@@ -530,6 +592,20 @@ def create_recorder_router(runtime: Any, access: Any, workflows: Any, router: An
         await manager.cancel(manager.get(session_id))
         return {"cancelled": True}
 
+    viewer_roles = Depends(access.require("viewer", "operator", "developer", "approver"))
+
+    @router.get("/api/v1/recorder/videos/{workflow_id}")
+    async def list_videos(workflow_id: str, principal=viewer_roles):
+        files = workflow_videos(workflow_id)
+        return {"videos": [{"part": i, "bytes": f.stat().st_size} for i, f in enumerate(files, start=1)]}
+
+    @router.get("/api/v1/recorder/videos/{workflow_id}/{part}")
+    async def get_video(workflow_id: str, part: int, principal=viewer_roles):
+        files = workflow_videos(workflow_id)
+        if not 1 <= part <= len(files):
+            raise HTTPException(status_code=404, detail="No video kept for this workflow")
+        return FileResponse(files[part - 1], media_type="video/webm", filename=f"{workflow_id}-{part}.webm")
+
     @router.websocket("/api/v1/recorder/{session_id}/live")
     async def live(websocket: WebSocket, session_id: str):
         await websocket.accept()
@@ -556,7 +632,7 @@ def create_recorder_router(runtime: Any, access: Any, workflows: Any, router: An
             session.subscribers.add(websocket)
             await websocket.send_json({"type": "ready", **session.public()})
             with contextlib.suppress(Exception):   # a fresh frame straight away
-                shot = await session.page.screenshot(type="jpeg", quality=60)
+                shot = await session.page.screenshot(type="jpeg", quality=FRAME_QUALITY)
                 await websocket.send_json({"type": "frame", "data": base64.b64encode(shot).decode()})
             while True:
                 msg = await websocket.receive_json()

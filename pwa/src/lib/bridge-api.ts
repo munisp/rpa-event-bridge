@@ -84,6 +84,16 @@ export class BridgeClient {
     return payload as T
   }
 
+  /** Fetch a file (e.g. a recording video) with the same sign-in as API calls; null when there is none. */
+  async blob(path: string): Promise<Blob | null> {
+    const headers = new Headers(this.headers(false))
+    headers.delete('X-CSRF-Token')
+    const response = await fetch(`${this.baseUrl}${path}`, { headers, credentials: 'include', cache: 'no-store' })
+    if (response.status === 404) return null
+    if (!response.ok) throw new Error(`${response.status}: could not load the file`)
+    return response.blob()
+  }
+
   /** WebSocket address for a live API path (same host as the API). */
   wsUrl(path: string) {
     const base = this.baseUrl || window.location.origin

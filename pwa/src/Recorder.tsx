@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Check, CircleAlert, KeyRound, LoaderCircle, Play, Square, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Check, CircleAlert, KeyRound, LoaderCircle, Maximize2, Minimize2, Play, Square, Trash2, X } from 'lucide-react'
 import type { BridgeClient } from '@/lib/bridge-api'
 
 type CapturedStep = { index: number; step: Record<string, unknown>; describe: string; sensitive: boolean; page_url: string }
@@ -34,7 +34,7 @@ export default function BrowserRecorder({ client, platforms, onClose }: { client
 
   if (done) return <Overlay title="Recording saved" onClose={onClose}>
     <div className="rec-done"><Check size={28} /><h2>{String(done.workflow?.platform)}/{String(done.workflow?.name)} v{String(done.workflow?.version)}</h2>
-      <p>Saved as a <strong>draft</strong> in Workflows with {Array.isArray(done.workflow?.steps) ? done.workflow.steps.length : 0} steps.{done.session_state ? ' The signed-in browser session was kept for this app, so the robot can replay without signing in again.' : ''}</p>
+      <p>Saved as a <strong>draft</strong> in Workflows with {Array.isArray(done.workflow?.steps) ? done.workflow.steps.length : 0} steps.{done.session_state ? ' The signed-in browser session was kept for this app, so the robot can replay without signing in again.' : ''}{done.videos ? ' A video of the session is kept with it: open the workflow to watch it.' : ''}</p>
       <p>Next: open it in Workflows, run <strong>Replay validate</strong>, then <strong>Approve</strong> and <strong>Activate</strong>.</p>
       <button className="primary-button" onClick={onClose}>Back to Workflows</button></div>
   </Overlay>
@@ -64,6 +64,7 @@ function LiveRecorder({ client, initial, onSaved, onClose }: { client: BridgeCli
   const [notice, setNotice] = useState('')
   const [secrets, setSecrets] = useState<Record<number, string>>({})
   const [saving, setSaving] = useState(false)
+  const [wide, setWide] = useState(false)
   const ws = useRef<WebSocket | null>(null)
   const img = useRef<HTMLImageElement | null>(null)
   const lastMove = useRef(0)
@@ -132,11 +133,12 @@ function LiveRecorder({ client, initial, onSaved, onClose }: { client: BridgeCli
       <code className="rec-name">{initial.platform}/{initial.name}</code>
       <button className="icon-button" onClick={() => send({ type: 'back' })} aria-label="Back" title="Back"><ArrowLeft size={17} /></button>
       <form className="rec-address" onSubmit={e => { e.preventDefault(); send({ type: 'navigate', url: address }) }}><input value={address} onChange={e => setAddress(e.target.value)} aria-label="Address" /></form>
+      <button className="icon-button" onClick={() => setWide(w => !w)} aria-label={wide ? 'Show steps' : 'Full width'} title={wide ? 'Show steps' : 'Full width (hide steps)'}>{wide ? <Minimize2 size={17} /> : <Maximize2 size={17} />}</button>
       <button className="secondary-button compact" onClick={() => void cancel()}><X size={16} />Discard</button>
       <button className="primary-button compact" onClick={() => void save()} disabled={saving || status === 'connecting'}>{saving ? <LoaderCircle className="spin" size={16} /> : <Square size={14} />}Stop &amp; save</button>
     </header>
     {notice && <p className="rec-notice"><CircleAlert size={15} />{notice}</p>}
-    <div className="rec-body">
+    <div className={`rec-body${wide ? ' wide' : ''}`}>
       <div className="rec-screen" tabIndex={0} onKeyDown={onKeyDown}
         onPaste={e => { const t = e.clipboardData.getData('text'); if (t) send({ type: 'text', text: t }); e.preventDefault() }}
         onContextMenu={e => e.preventDefault()}>

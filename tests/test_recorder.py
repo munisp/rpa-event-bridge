@@ -86,3 +86,21 @@ def test_missing_or_broken_saved_file_is_harmless(tmp_path):
     assert load_saved_platforms(cfg, tmp_path / "none.json") == []
     (tmp_path / "bad.json").write_text("{not json")
     assert load_saved_platforms(cfg, tmp_path / "bad.json") == [] and cfg.platforms == {}
+
+
+def test_videos_listed_in_order_and_pruned(tmp_path):
+    import os, time as _t
+    from legacy_bridge.recorder import prune_videos, workflow_videos
+    wid = "976e8e33-b350-4489-817c-375eb6d0e661"
+    for name in (f"{wid}.webm", f"{wid}_tab3.webm", f"{wid}_tab2.webm", f"{wid}_tabx.webm"):
+        (tmp_path / name).write_bytes(b"v")
+    assert [f.name for f in workflow_videos(wid, tmp_path)] == [f"{wid}.webm", f"{wid}_tab2.webm", f"{wid}_tab3.webm"]
+    assert workflow_videos("../etc/passwd", tmp_path) == []
+    (tmp_path / f"{wid}_tabx.webm").unlink()
+    now = _t.time()
+    for n in range(4):   # four more recordings, older than wid's
+        f = tmp_path / f"{n:08d}-0000-0000-0000-000000000000.webm"; f.write_bytes(b"v"); os.utime(f, (now - 100 - n, now - 100 - n))
+    removed = prune_videos(tmp_path, keep=2)
+    names = {f.name for f in tmp_path.glob("*.webm")}
+    assert f"{wid}_tab2.webm" in names and "00000000-0000-0000-0000-000000000000.webm" in names
+    assert removed == 3 and len([n for n in names if not n.startswith(wid)]) == 1
