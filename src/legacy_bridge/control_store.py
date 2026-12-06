@@ -31,6 +31,8 @@ class ControlStore(ABC):
     async def append_event(self, event: LiveEvent) -> LiveEvent: ...
     @abstractmethod
     async def events(self, after: int = 0, limit: int = 200) -> list[LiveEvent]: ...
+    @abstractmethod
+    async def latest_events(self, limit: int = 200) -> list[LiveEvent]: ...
 
 
 class InMemoryControlStore(ControlStore):
@@ -78,6 +80,9 @@ class InMemoryControlStore(ControlStore):
 
     async def events(self, after: int = 0, limit: int = 200) -> list[LiveEvent]:
         return [item.model_copy(deep=True) for item in self.live_events if item.sequence > after][:limit]
+
+    async def latest_events(self, limit: int = 200) -> list[LiveEvent]:
+        return [item.model_copy(deep=True) for item in reversed(self.live_events[-limit:])] if limit > 0 else []
 
 
 class PostgresControlStore(ControlStore):
@@ -162,6 +167,18 @@ class PostgresControlStore(ControlStore):
             """SELECT sequence,event_type,payload,created_at FROM bridge_control_events
                WHERE sequence>$1 ORDER BY sequence LIMIT $2""", after, limit,
         )
+        return self._live_events(rows)
+
+    async def latest_events(self, limit: int = 200) -> list[LiveEvent]:
+        """The newest events, newest first: what an operator opening the live view needs to see."""
+        rows = await self._pool().fetch(
+            """SELECT sequence,event_type,payload,created_at FROM bridge_control_events
+               ORDER BY sequence DESC LIMIT $1""", limit,
+        )
+        return self._live_events(rows)
+
+    @staticmethod
+    def _live_events(rows) -> list[LiveEvent]:
         result = []
         for row in rows:
             payload = row["payload"]

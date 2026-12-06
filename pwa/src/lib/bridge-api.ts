@@ -114,19 +114,24 @@ export class BridgeClient {
     const [platforms, routes, workflows, deadLetters, capabilities, counts] = await Promise.all([
       this.get<{ platforms: Platform[] }>('/api/v1/platforms'),
       this.get<{ routes: Route[] }>('/api/v1/routes'),
-      this.get<{ items: Workflow[] }>('/api/v1/workflows'),
+      this.get<{ items?: Workflow[]; workflows?: Workflow[] }>('/api/v1/workflows'),
       this.get<{ items: DeadLetter[] }>('/api/v1/dead-letters?limit=100'),
       this.get<BridgeData['capabilities']>('/api/v1/capabilities'),
       this.get<BridgeData['counts']>('/api/v1/event-counts'),
     ])
-    return { platforms: platforms.platforms, routes: routes.routes, workflows: workflows.items, deadLetters: deadLetters.items, capabilities, counts }
+    // GET /api/v1/platforms has no live circuit state; read each platform's circuit so the console shows real breakers.
+    const withCircuits = await Promise.all(platforms.platforms.map(async (platform) => {
+      try { return { ...platform, circuit: await this.get<NonNullable<Platform['circuit']>>(`/api/v1/platforms/${encodeURIComponent(platform.name)}/circuit`) } }
+      catch { return platform }
+    }))
+    return { platforms: withCircuits, routes: routes.routes, workflows: workflows.items ?? workflows.workflows ?? [], deadLetters: deadLetters.items, capabilities, counts }
   }
 
   async loadControl(): Promise<ControlData> {
     const queries: [keyof ControlData, string][] = [
       ['overview', '/overview'], ['preflights', '/preflights'], ['routes', '/routes'],
       ['tasks', '/tasks'], ['rules', '/notifications/rules'], ['deliveries', '/notifications/deliveries'],
-      ['events', '/events?limit=100'], ['connectors', '/connectors'], ['templates', '/templates'],
+      ['events', '/events?limit=100&latest=true'], ['connectors', '/connectors'], ['templates', '/templates'],
       ['runs', '/reconciliation/runs'], ['findings', '/reconciliation/findings'], ['sessions', '/sessions'],
       ['changes', '/changes'], ['documents', '/documents'], ['documentJobs', '/documents/jobs'],
       ['documentSchemas', '/documents/schemas'], ['documentProfiles', '/documents/profiles'],

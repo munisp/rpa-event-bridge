@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from legacy_bridge.api import create_api
-from legacy_bridge.control_models import DocumentReview
+from legacy_bridge.control_models import DocumentReview, LiveEvent
 from legacy_bridge.control_store import InMemoryControlStore
 from legacy_bridge.models import BridgeEvent
 from legacy_bridge.runtime import BridgeRuntime
@@ -63,6 +63,13 @@ async def test_preflight_mapping_and_live_event_history(control_client):
     assert preview.json()["unmapped_sources"] == ["ignored"]
     events = await client.get("/api/v1/control/events")
     assert any(item["event_type"] == "preflight.completed" for item in events.json()["items"])
+    for index in range(3):
+        await runtime.control_plane.store.append_event(LiveEvent(event_type=f"test.latest.{index}"))
+    latest = (await client.get("/api/v1/control/events?latest=true&limit=2")).json()["items"]
+    assert [item["event_type"] for item in latest] == ["test.latest.2", "test.latest.1"]
+    assert latest[0]["sequence"] > latest[1]["sequence"]
+    oldest = (await client.get("/api/v1/control/events?limit=1")).json()["items"]
+    assert oldest[0]["sequence"] < latest[1]["sequence"]
     reports = await client.get("/api/v1/control/preflights")
     assert reports.json()["items"][0]["actor"] == "api-key"
 

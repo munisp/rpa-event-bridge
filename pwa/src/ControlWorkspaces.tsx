@@ -190,7 +190,16 @@ function LiveOperations({ data, client, demo, notify, refresh }: WorkspaceProps)
     } catch (error) { if (!controller.signal.aborted) notify(error instanceof Error ? error.message : String(error), 'error') }
     finally { if (abort.current === controller) abort.current = null; setStreaming(false) }
   }, [client, demo, notify])
-  useEffect(() => { setEvents(data.events); cursor.current = Math.max(cursor.current, ...data.events.map(item => item.sequence)) }, [data.events])
+  // History arrives newest first; merge it with anything already streamed so a background reload never drops lines.
+  useEffect(() => {
+    setEvents(items => {
+      if (pausedRef.current) return items
+      const bySequence = new Map(items.map(item => [item.sequence, item]))
+      for (const item of data.events) bySequence.set(item.sequence, item)
+      return [...bySequence.values()].sort((a, b) => b.sequence - a.sequence).slice(0, 200)
+    })
+    cursor.current = Math.max(cursor.current, ...data.events.map(item => item.sequence))
+  }, [data.events])
   useEffect(() => () => stop(), [stop])
   return <Page eyebrow="OBSERVE / LIVE" title="Real-time operations console" description="Follow authenticated, ordered operational events. The durable PostgreSQL ledger remains the accounting authority; this stream is observational." actions={<div className="row-actions"><button className="icon-button" aria-label="Refresh history" onClick={() => void refresh()}><RefreshCw size={16} /></button><button className="secondary-button" onClick={() => setPaused(value => !value)}>{paused ? <Play size={15} /> : <Square size={15} />}{paused ? 'Resume display' : 'Pause display'}</button><button className={streaming ? 'secondary-button' : 'primary-button'} disabled={demo} onClick={() => streaming ? stop() : void start()}><Radio size={16} />{streaming ? 'Disconnect' : 'Connect live'}</button></div>}>
     <ControlNotice demo={demo} /><div className="live-status"><span className={`live-dot ${streaming ? 'active' : ''}`} /><strong>{demo ? 'Demonstration events' : streaming ? 'Authenticated stream connected' : 'Historical view'}</strong><span>Cursor {cursor.current}</span></div>

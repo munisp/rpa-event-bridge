@@ -39,6 +39,9 @@ const controlNav: Array<{ id: ControlView; label: string; icon: typeof Activity;
   { id: 'adapters', label: 'Robot adapters', icon: Bot, detail: 'Desktop and vendor robots' },
 ]
 const controlViews = new Set<View>(controlNav.map(item => item.id))
+const AUTO_REFRESH_MS = 10_000
+// Only a breaker the bridge reports as open or half-open needs attention; a missing state is unknown, not open.
+const isOpenCircuit = (state?: string) => state === 'open' || state === 'half_open'
 
 const statusLabels: Record<Workflow['status'], string> = {
   draft: 'Draft', validated: 'Replay validated', approved: 'Approved', canary: 'Canary', active: 'Active', retired: 'Retired',
@@ -99,6 +102,25 @@ function App() {
 
   useEffect(() => { void refresh() }, [refresh])
   useEffect(() => { if (controlViews.has(view)) void refreshControl() }, [refreshControl, view])
+  // Keep the picture current without the refresh button: quietly reload every 10 s while the tab is visible.
+  useEffect(() => {
+    if (demo || !client) return
+    let busy = false
+    const tick = async () => {
+      if (busy || document.visibilityState !== 'visible') return
+      busy = true
+      try {
+        const reads: Promise<unknown>[] = [client.load().then(setData)]
+        if (controlViews.has(view)) reads.push(client.loadControl().then(setControl))
+        await Promise.all(reads)
+      } catch { /* a missed background refresh is retried on the next tick; the refresh button still reports errors */ }
+      finally { busy = false }
+    }
+    const timer = window.setInterval(() => { void tick() }, AUTO_REFRESH_MS)
+    const onVisible = () => { if (document.visibilityState === 'visible') void tick() }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible) }
+  }, [client, demo, view])
 
   async function establish(next: BridgeClient) {
     const identity = await next.me()
@@ -194,7 +216,7 @@ function App() {
     return <ConnectionScreen {...{ baseUrl, setBaseUrl, apiKey, setApiKey, connecting, connectError, connect, startDemo, startSSO }} />
   }
 
-  const openCircuits = data.platforms.filter((item) => item.circuit?.state !== 'closed').length
+  const openCircuits = data.platforms.filter((item) => isOpenCircuit(item.circuit?.state)).length
 
   return (
     <div className="app-shell">
@@ -274,7 +296,7 @@ function ConnectionScreen(props: {
 }
 
 function Overview({ data, setView }: { data: BridgeData; setView: (view: View) => void }) {
-  const open = data.platforms.filter((item) => item.circuit?.state !== 'closed')
+  const open = data.platforms.filter((item) => isOpenCircuit(item.circuit?.state))
   const recent = data.workflows.slice().sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
   return <>
     <div className="page-heading"><div><p className="overline">OPERATIONS / REAL TIME</p><h1>System overview</h1><p>Authoritative event activity and legacy connection health.</p></div><button className="primary-button compact" onClick={() => setView('setup')}><Plus size={17} />New configuration</button></div>

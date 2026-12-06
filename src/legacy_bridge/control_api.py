@@ -312,8 +312,10 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
         return item.model_dump(mode="json")
 
     @router.get("/events", dependencies=[viewer])
-    async def live_events(after: int = 0, limit: int = 200):
-        items = await control.store.events(max(0, after), min(max(limit, 1), 500))
+    async def live_events(after: int = 0, limit: int = 200, latest: bool = False):
+        bounded = min(max(limit, 1), 500)
+        # latest=true: the newest events, newest first (the console's opening view); otherwise ascending after a cursor.
+        items = await (control.store.latest_events(bounded) if latest else control.store.events(max(0, after), bounded))
         return {"items": [item.model_dump(mode="json") for item in items]}
 
     @router.get("/events/stream", dependencies=[viewer])
