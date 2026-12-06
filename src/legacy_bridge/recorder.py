@@ -1,0 +1,507 @@
+"""In-console browser recorder.
+
+A person records a workflow by using a real browser that runs on the bridge and is shown live in the console:
+Chromium's screencast frames go to the console over a WebSocket, and the person's mouse and keyboard come back
+the same way. A script inside the recorded page turns each click, typed field and choice into a BrowserStep
+(semantic locator first, CSS fallbacks after). On save the steps go through the normal recording service, so
+drafts, replay validation, approval and the sensitive-value guard all apply unchanged, and the signed-in browser
+state is kept for the platform so the robot can replay without a separate sign-in.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import hmac
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
+
+from .config import BrowserStep
+
+log = logging.getLogger(__name__)
+
+VIEWPORT = {"width": 1280, "height": 800}
+MAX_SESSIONS = 2
+IDLE_SECONDS = 15 * 60
+SESSION_DIR = Path("artifacts") / "recordings"
+_SENSITIVE_HINT = re.compile(r"pass(word)?|secret|token|api[\s_-]?key|otp|one[_-]?time|pin\b|cvv|card", re.I)
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
+_KEYS = {
+    "Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+    "Home", "End", "PageUp", "PageDown", "Space",
+}
+
+# Runs inside every recorded page. It never sends a password field's value: such fields are reported as
+# sensitive and the value stays in the browser.
+CAPTURE_SCRIPT = r"""
+(() => {
+  if (window.__rpaRecorderInstalled) return; window.__rpaRecorderInstalled = true;
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  const short = s => { s = clean(s); return s.length > 80 ? '' : s; };
+  const esc = s => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+  const dynamicId = id => /\d{3,}|[0-9a-f]{8}-|:r\d|^ember|^react|^mui-/i.test(id);
+  const roleOf = el => {
+    const r = el.getAttribute('role'); if (r) return r;
+    const t = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+    if (t === 'a' && el.hasAttribute('href')) return 'link';
+    if (t === 'button' || (t === 'input' && ['submit', 'button', 'reset'].includes(type))) return 'button';
+    if (t === 'input' && type === 'checkbox') return 'checkbox';
+    if (t === 'input' && type === 'radio') return 'radio';
+    if (t === 'select') return 'combobox';
+    if (t === 'textarea' || (t === 'input' && !['hidden', 'file', 'image'].includes(type))) return 'textbox';
+    if (/^h[1-6]$/.test(t)) return 'heading';
+    return null;
+  };
+  const labelOf = el => {
+    const aria = el.getAttribute('aria-label'); if (aria) return short(aria);
+    const by = el.getAttribute('aria-labelledby');
+    if (by) { const l = by.split(/\s+/).map(i => document.getElementById(i)).filter(Boolean).map(n => n.innerText).join(' '); if (short(l)) return short(l); }
+    if (el.id) { const l = document.querySelector(`label[for="${esc(el.id)}"]`); if (l && short(l.innerText)) return short(l.innerText); }
+    const wrap = el.closest('label'); if (wrap && short(wrap.innerText)) return short(wrap.innerText);
+    return '';
+  };
+  const nameOf = el => short(el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title') || el.getAttribute('alt') || '');
+  const cssPath = el => {
+    if (el.id && !dynamicId(el.id)) return '#' + esc(el.id);
+    for (const a of ['data-testid', 'data-test', 'data-qa', 'name']) {
+      const v = el.getAttribute(a); if (v) return `${el.tagName.toLowerCase()}[${a}="${v.replace(/"/g, '\\"')}"]`;
+    }
+    const parts = []; let n = el;
+    while (n && n.nodeType === 1 && parts.length < 5 && n !== document.body) {
+      let p = n.tagName.toLowerCase();
+      if (n.id && !dynamicId(n.id)) { parts.unshift('#' + esc(n.id)); break; }
+      const sib = n.parentElement ? [...n.parentElement.children].filter(c => c.tagName === n.tagName) : [];
+      if (sib.length > 1) p += `:nth-of-type(${sib.indexOf(n) + 1})`;
+      parts.unshift(p); n = n.parentElement;
+    }
+    return parts.join(' > ');
+  };
+  const describe = el => {
+    const out = { candidates: [] };
+    const tid = el.getAttribute('data-testid');
+    const role = roleOf(el), label = labelOf(el), ph = el.getAttribute('placeholder');
+    const href = el.tagName === 'A' ? el.getAttribute('href') : null;
+    if (tid) out.test_id = tid;
+    else if (role === 'textbox' || role === 'combobox' || role === 'checkbox' || role === 'radio') {
+      if (label) out.label = label; else if (ph) out.placeholder = short(ph);
+      else if (role && nameOf(el) && role !== 'textbox') { out.role = role; out.name = nameOf(el); }
+    } else if (role && nameOf(el)) { out.role = role; out.name = nameOf(el); }
+    else if (label) out.label = label;
+    const css = cssPath(el); if (css) out.candidates.push(css);
+    if (href && !/^javascript:/i.test(href)) out.candidates.unshift(`a[href="${href.replace(/"/g, '\\"')}"]`);
+    if (!out.test_id && !out.label && !out.placeholder && !out.role) { out.selector = out.candidates.shift() || el.tagName.toLowerCase(); }
+    out.sensitive = (el.type || '').toLowerCase() === 'password' || el.autocomplete === 'one-time-code';
+    out.hint = clean([label, ph, el.name, el.id, el.autocomplete].join(' '));
+    out.describe = clean(`${role || el.tagName.toLowerCase()} ${label || nameOf(el) || ph || ''}`).slice(0, 100);
+    return out;
+  };
+  const target = e => {
+    let el = e.composedPath ? e.composedPath()[0] : e.target;
+    if (el && el.nodeType !== 1) el = el.parentElement;
+    const actionable = el && el.closest('a,button,input,select,textarea,label,summary,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=checkbox],[onclick]');
+    return actionable || el;
+  };
+  const send = msg => { try { window.__rpaRecord(msg); } catch (_) {} };
+  document.addEventListener('click', e => {
+    const el = target(e); if (!el) return;
+    const t = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+    if ((t === 'input' && !['submit', 'button', 'reset', 'checkbox', 'radio', 'image'].includes(type)) || t === 'textarea' || t === 'select') return;
+    send({ action: 'click', ...describe(el) });
+  }, true);
+  document.addEventListener('change', e => {
+    const el = e.target; if (!el || el.nodeType !== 1) return;
+    const t = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
+    if (t === 'select') { send({ action: 'select_option', value: el.value, ...describe(el) }); return; }
+    if (t === 'textarea' || (t === 'input' && !['checkbox', 'radio', 'submit', 'button', 'file', 'hidden'].includes(type))) {
+      const d = describe(el);
+      send({ action: 'fill', value: d.sensitive ? '' : el.value, ...d });
+    }
+  }, true);
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Enter') return;
+    const el = e.target; if (!el || !['INPUT', 'TEXTAREA'].includes(el.tagName)) return;
+    const d = describe(el);
+    send({ action: 'fill', value: d.sensitive ? '' : el.value, ...d });
+    send({ action: 'press', value: 'Enter', ...d });
+  }, true);
+})();
+"""
+
+
+class RecorderStartRequest(BaseModel):
+    platform: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    name: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", max_length=100)
+    url: str = Field(pattern=r"^https?://", max_length=2000)
+    reuse_session: bool = True
+
+
+class RecorderStopRequest(BaseModel):
+    # step index -> environment variable name holding the real value (for password-like fields)
+    sensitive_env: dict[int, str] = Field(default_factory=dict)
+    removed: list[int] = Field(default_factory=list)
+    save_session: bool = True
+
+
+@dataclass
+class CapturedStep:
+    step: BrowserStep
+    describe: str
+    sensitive: bool = False
+    page_url: str = ""
+
+    def public(self, index: int) -> dict[str, Any]:
+        data = self.step.model_dump(exclude_none=True, exclude_defaults=True)
+        data["action"] = self.step.action
+        if self.sensitive:
+            data["value"] = "(hidden: choose a secret name)"
+        return {"index": index, "step": data, "describe": self.describe, "sensitive": self.sensitive, "page_url": self.page_url}
+
+
+@dataclass
+class RecorderSession:
+    session_id: str
+    platform: str
+    name: str
+    actor: str
+    start_url: str
+    steps: list[CapturedStep] = field(default_factory=list)
+    last_activity: float = field(default_factory=time.time)
+    subscribers: set[WebSocket] = field(default_factory=set)
+    playwright: Any = None
+    browser: Any = None
+    context: Any = None
+    page: Any = None
+    cdp: Any = None
+    closed: bool = False
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id, "platform": self.platform, "name": self.name,
+            "start_url": self.start_url, "url": getattr(self.page, "url", ""),
+            "steps": [s.public(i) for i, s in enumerate(self.steps)],
+            "viewport": VIEWPORT, "idle_seconds_left": max(0, int(IDLE_SECONDS - (time.time() - self.last_activity))),
+        }
+
+
+def step_from_capture(raw: dict[str, Any]) -> tuple[BrowserStep, bool, str]:
+    """Turn a capture-script message into a BrowserStep. Values of sensitive fields are never kept."""
+    action = raw.get("action")
+    if action not in {"click", "fill", "press", "select_option"}:
+        raise ValueError("unsupported captured action")
+    hints = " ".join(str(raw.get(k) or "") for k in ("hint", "label", "name", "placeholder", "test_id"))
+    sensitive = bool(raw.get("sensitive")) or (action == "fill" and bool(_SENSITIVE_HINT.search(hints)))
+    data: dict[str, Any] = {"action": action}
+    for key in ("test_id", "label", "placeholder", "selector"):
+        if raw.get(key):
+            data[key] = str(raw[key])[:500]
+            break
+    else:
+        if raw.get("role"):
+            data["role"] = str(raw["role"])[:50]
+            if raw.get("name"):
+                data["name"] = str(raw["name"])[:200]
+    candidates = [str(c)[:500] for c in raw.get("candidates", []) if c][:5]
+    if candidates:
+        data["selector_candidates"] = candidates
+    if action in {"fill", "select_option", "press"}:
+        data["value"] = "" if (sensitive and action == "fill") else str(raw.get("value", ""))[:2000]
+    if not any(k in data for k in ("test_id", "label", "placeholder", "selector", "role")):
+        if not candidates:
+            raise ValueError("captured element has no locator")
+        data["selector"] = data.pop("selector_candidates")[0]
+    return BrowserStep(**data), sensitive and action == "fill", str(raw.get("describe", ""))[:120]
+
+
+def _same_target(a: BrowserStep, b: BrowserStep) -> bool:
+    keys = ("selector", "role", "name", "label", "text", "test_id", "placeholder")
+    return all(getattr(a, k) == getattr(b, k) for k in keys)
+
+
+def add_captured(steps: list[CapturedStep], new: CapturedStep) -> None:
+    """Append, merging noise: repeated fills of one field keep the last value; a fill+press pair from the
+    Enter key does not duplicate an identical earlier fill."""
+    if steps and new.step.action == "fill":
+        last = steps[-1]
+        if last.step.action == "fill" and _same_target(last.step, new.step):
+            steps[-1] = new
+            return
+    if steps and new.step.action == "press" and len(steps) >= 2:
+        prev = steps[-1]
+        if prev.step.action == "press" and _same_target(prev.step, new.step) and prev.step.value == new.step.value:
+            return
+    steps.append(new)
+
+
+class RecorderManager:
+    def __init__(self, runtime: Any, workflows: Any):
+        self.runtime = runtime
+        self.workflows = workflows
+        self.sessions: dict[str, RecorderSession] = {}
+        self._reaper: asyncio.Task | None = None
+
+    def session_path(self, platform: str) -> Path:
+        return SESSION_DIR / f"{platform}-session.json"
+
+    def get(self, session_id: str) -> RecorderSession:
+        session = self.sessions.get(session_id)
+        if session is None or session.closed:
+            raise HTTPException(status_code=404, detail="Unknown or finished recording")
+        return session
+
+    async def start(self, body: RecorderStartRequest, actor: str) -> RecorderSession:
+        platforms = getattr(self.runtime.config, "platforms", {})
+        if body.platform not in platforms or not platforms[body.platform].enabled:
+            raise HTTPException(status_code=409, detail=f"Unknown or disabled platform: {body.platform}")
+        live = [s for s in self.sessions.values() if not s.closed]
+        if len(live) >= MAX_SESSIONS:
+            raise HTTPException(status_code=429, detail="Too many recordings are open; stop one first")
+        from playwright.async_api import async_playwright
+        session = RecorderSession(uuid.uuid4().hex, body.platform, body.name, actor, body.url)
+        try:
+            session.playwright = await async_playwright().start()
+            session.browser = await session.playwright.chromium.launch(headless=True)
+            state = self.session_path(body.platform)
+            session.context = await session.browser.new_context(
+                viewport=VIEWPORT, storage_state=str(state) if body.reuse_session and state.exists() else None,
+            )
+            await session.context.expose_binding("__rpaRecord", lambda source, msg: self._captured(session, source, msg))
+            await session.context.add_init_script(CAPTURE_SCRIPT)
+            session.context.on("page", lambda page: asyncio.ensure_future(self._follow(session, page)))
+            page = await session.context.new_page()
+            await self._follow(session, page)
+            await page.goto(body.url, wait_until="domcontentloaded", timeout=45000)
+            session.steps.append(CapturedStep(BrowserStep(action="goto", url=body.url), f"open {body.url}", page_url=body.url))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            await self._close(session)
+            raise HTTPException(status_code=502, detail=f"Could not open the recording browser: {exc.__class__.__name__}") from exc
+        self.sessions[session.session_id] = session
+        if self._reaper is None or self._reaper.done():
+            self._reaper = asyncio.create_task(self._reap())
+        return session
+
+    async def _follow(self, session: RecorderSession, page: Any) -> None:
+        """Show the newest page (a link that opens a new tab moves the view there)."""
+        if session.closed:
+            return
+        if session.cdp is not None:
+            with contextlib.suppress(Exception):
+                await session.cdp.send("Page.stopScreencast")
+        session.page = page
+        page.on("close", lambda _: asyncio.ensure_future(self._page_closed(session, page)))
+        page.on("framenavigated", lambda frame: asyncio.ensure_future(self._broadcast(session, {"type": "url", "url": page.url})) if frame == page.main_frame else None)
+        session.cdp = await session.context.new_cdp_session(page)
+        session.cdp.on("Page.screencastFrame", lambda params: asyncio.ensure_future(self._frame(session, params)))
+        await session.cdp.send("Page.startScreencast", {
+            "format": "jpeg", "quality": 60, "maxWidth": VIEWPORT["width"], "maxHeight": VIEWPORT["height"], "everyNthFrame": 1,
+        })
+
+    async def _page_closed(self, session: RecorderSession, page: Any) -> None:
+        if session.page is page and not session.closed:
+            remaining = [p for p in session.context.pages if not p.is_closed()]
+            if remaining:
+                await self._follow(session, remaining[-1])
+
+    async def _frame(self, session: RecorderSession, params: dict[str, Any]) -> None:
+        with contextlib.suppress(Exception):
+            await session.cdp.send("Page.screencastFrameAck", {"sessionId": params["sessionId"]})
+        await self._broadcast(session, {"type": "frame", "data": params["data"]})
+
+    def _captured(self, session: RecorderSession, source: Any, msg: Any) -> None:
+        if session.closed or not isinstance(msg, dict):
+            return
+        try:
+            step, sensitive, describe = step_from_capture(msg)
+        except Exception:
+            return
+        page = source.get("page") if isinstance(source, dict) else None
+        page_url = getattr(page, "url", "") or ""
+        add_captured(session.steps, CapturedStep(step, describe, sensitive, page_url))
+        session.last_activity = time.time()
+        asyncio.ensure_future(self._broadcast(session, {"type": "steps", "steps": [s.public(i) for i, s in enumerate(session.steps)]}))
+
+    async def _broadcast(self, session: RecorderSession, message: dict[str, Any]) -> None:
+        for ws in list(session.subscribers):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                session.subscribers.discard(ws)
+
+    async def handle_input(self, session: RecorderSession, msg: dict[str, Any]) -> None:
+        page = session.page
+        if page is None or page.is_closed():
+            return
+        session.last_activity = time.time()
+        kind = msg.get("type")
+        if kind == "mouse":
+            x = max(0.0, min(float(msg.get("x", 0)), VIEWPORT["width"]))
+            y = max(0.0, min(float(msg.get("y", 0)), VIEWPORT["height"]))
+            button = msg.get("button", "left") if msg.get("button") in {"left", "right", "middle"} else "left"
+            if msg.get("event") == "move":
+                await page.mouse.move(x, y)
+            elif msg.get("event") == "down":
+                await page.mouse.move(x, y); await page.mouse.down(button=button)
+            elif msg.get("event") == "up":
+                await page.mouse.move(x, y); await page.mouse.up(button=button)
+        elif kind == "wheel":
+            await page.mouse.wheel(float(msg.get("dx", 0)), float(msg.get("dy", 0)))
+        elif kind == "text":
+            text = str(msg.get("text", ""))[:2000]
+            if text:
+                await page.keyboard.insert_text(text)
+        elif kind == "key":
+            key = str(msg.get("key", ""))
+            mods = [m for m in msg.get("modifiers", []) if m in {"Shift", "Control", "Alt", "Meta"}]
+            if key in _KEYS or (mods and len(key) == 1):
+                await page.keyboard.press("+".join([*mods, key]))
+        elif kind == "navigate":
+            url = str(msg.get("url", ""))
+            if re.match(r"^https?://", url):
+                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                add_captured(session.steps, CapturedStep(BrowserStep(action="goto", url=url), f"open {url}", page_url=url))
+                await self._broadcast(session, {"type": "steps", "steps": [s.public(i) for i, s in enumerate(session.steps)]})
+        elif kind == "back":
+            with contextlib.suppress(Exception):
+                await page.go_back(wait_until="domcontentloaded", timeout=30000)
+
+    def remove_step(self, session: RecorderSession, index: int) -> None:
+        if 0 < index < len(session.steps):   # the opening goto stays
+            session.steps.pop(index)
+
+    async def stop(self, session: RecorderSession, body: RecorderStopRequest) -> dict[str, Any]:
+        kept = [(i, s) for i, s in enumerate(session.steps) if i not in set(body.removed)]
+        for i, s in kept:
+            if s.sensitive and not _ENV_NAME.fullmatch(body.sensitive_env.get(i, "")):
+                raise HTTPException(status_code=422, detail=f"Step {i} ({s.describe}) needs a secret name, e.g. {session.platform.upper()}_PASSWORD")
+        if len(kept) < 2:
+            raise HTTPException(status_code=422, detail="Record at least one action besides opening the page")
+        saved_state = ""
+        if body.save_session:
+            path = self.session_path(session.platform)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            await session.context.storage_state(path=str(temporary))
+            temporary.chmod(0o600)
+            temporary.replace(path)
+            saved_state = str(path)
+        recording = await self.workflows.start_recording(session.platform, session.name, session.actor, 2)
+        for i, s in kept:
+            await self.workflows.add_step(recording.session_id, s.step, sensitive_env=body.sensitive_env.get(i) if s.sensitive else None)
+        # a recording needs at least one verification: check the page the person finished on
+        final_url = getattr(session.page, "url", "")
+        if final_url.startswith("http"):
+            pattern = re.sub(r"\?.*$", "", final_url)
+            await self.workflows.add_step(recording.session_id, BrowserStep(action="wait_for_url", url=pattern + "*"), verification=True)
+        workflow = await self.workflows.complete_recording(recording.session_id)
+        await self.runtime.store.audit("workflow", workflow.workflow_id, "recorded_in_console", {
+            "platform": session.platform, "name": session.name, "steps": len(kept), "session_saved": bool(saved_state),
+        })
+        await self._close(session)
+        return {"workflow": workflow.model_dump(mode="json"), "session_state": saved_state}
+
+    async def cancel(self, session: RecorderSession) -> None:
+        await self._close(session)
+
+    async def _close(self, session: RecorderSession) -> None:
+        session.closed = True
+        await self._broadcast(session, {"type": "closed"})
+        for ws in list(session.subscribers):
+            with contextlib.suppress(Exception):
+                await ws.close()
+        session.subscribers.clear()
+        for obj, method in ((session.browser, "close"), (session.playwright, "stop")):
+            if obj is not None:
+                with contextlib.suppress(Exception):
+                    await getattr(obj, method)()
+        self.sessions.pop(session.session_id, None)
+
+    async def _reap(self) -> None:
+        while self.sessions:
+            await asyncio.sleep(30)
+            for session in list(self.sessions.values()):
+                if time.time() - session.last_activity > IDLE_SECONDS:
+                    log.info("Closing idle recording %s", session.session_id)
+                    await self._close(session)
+
+
+def create_recorder_router(runtime: Any, access: Any, workflows: Any) -> APIRouter:
+    router = APIRouter()
+    manager = RecorderManager(runtime, workflows)
+    record_roles = Depends(access.require("developer"))
+
+    @router.post("/api/v1/recorder", status_code=201)
+    async def start(body: RecorderStartRequest, request: Request, principal=record_roles):
+        session = await manager.start(body, access.actor(principal))
+        return session.public()
+
+    @router.get("/api/v1/recorder/{session_id}")
+    async def get(session_id: str, principal=record_roles):
+        return manager.get(session_id).public()
+
+    @router.delete("/api/v1/recorder/{session_id}/steps/{index}")
+    async def remove(session_id: str, index: int, principal=record_roles):
+        session = manager.get(session_id)
+        manager.remove_step(session, index)
+        return session.public()
+
+    @router.post("/api/v1/recorder/{session_id}/stop")
+    async def stop(session_id: str, body: RecorderStopRequest, principal=record_roles):
+        return await manager.stop(manager.get(session_id), body)
+
+    @router.post("/api/v1/recorder/{session_id}/cancel")
+    async def cancel(session_id: str, principal=record_roles):
+        await manager.cancel(manager.get(session_id))
+        return {"cancelled": True}
+
+    @router.websocket("/api/v1/recorder/{session_id}/live")
+    async def live(websocket: WebSocket, session_id: str):
+        await websocket.accept()
+        try:
+            principal = None
+            cookie = websocket.cookies.get("bridge_session", "")
+            if cookie and access.oidc_enabled:
+                with contextlib.suppress(Exception):
+                    principal = access.decode_session(cookie)
+            if principal is None:   # API-key users send the key as the first message, never in the URL
+                first = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+                key = str(first.get("api_key", "")) if isinstance(first, dict) else ""
+                if key and access.expected_key and hmac.compare_digest(key, access.expected_key):
+                    principal = type("P", (), {"roles": (access.config.api_key_role,)})()
+            if principal is None or not ({"developer", "admin"} & set(principal.roles)):
+                await websocket.send_json({"type": "error", "detail": "Not allowed to record"})
+                await websocket.close(code=4403)
+                return
+            session = manager.sessions.get(session_id)
+            if session is None or session.closed:
+                await websocket.send_json({"type": "error", "detail": "Recording has ended"})
+                await websocket.close(code=4404)
+                return
+            session.subscribers.add(websocket)
+            await websocket.send_json({"type": "ready", **session.public()})
+            with contextlib.suppress(Exception):   # a fresh frame straight away
+                shot = await session.page.screenshot(type="jpeg", quality=60)
+                await websocket.send_json({"type": "frame", "data": base64.b64encode(shot).decode()})
+            while True:
+                msg = await websocket.receive_json()
+                if isinstance(msg, dict) and not session.closed:
+                    try:
+                        await manager.handle_input(session, msg)
+                    except Exception as exc:   # one bad input never ends the recording
+                        await websocket.send_json({"type": "notice", "detail": f"{msg.get('type')}: {exc.__class__.__name__}"})
+        except (WebSocketDisconnect, asyncio.TimeoutError):
+            pass
+        finally:
+            for s in manager.sessions.values():
+                s.subscribers.discard(websocket)
+
+    router.recorder_manager = manager  # for tests
+    return router

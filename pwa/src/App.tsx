@@ -5,10 +5,11 @@ import {
   KeyRound, LoaderCircle, LockKeyhole, Menu, Network, Plus, RefreshCw,
   RotateCcw, Search, ServerCog, Settings2, ShieldCheck, Unplug, Upload, X, Zap,
   Bell, BookOpenCheck, Bot, ClipboardCheck, FileCheck2, Inbox, ListChecks, LogIn,
-  LogOut, Radio, Route, ScanSearch, SlidersHorizontal, UserRound,
+  LogOut, Play, Radio, Route, ScanSearch, SlidersHorizontal, UserRound,
 } from 'lucide-react'
 import { BridgeClient, demoControl, demoData, type AuthUser, type BridgeData, type ControlData, type Platform, type Workflow } from '@/lib/bridge-api'
 import ControlWorkspace, { type ControlView } from './ControlWorkspaces'
+import BrowserRecorder from './Recorder'
 import './App.css'
 
 type View = 'overview' | 'setup' | 'platforms' | 'workflows' | 'recovery' | ControlView
@@ -256,7 +257,7 @@ function App() {
           {view === 'overview' && <Overview data={data} setView={setView} />}
           {view === 'setup' && <Setup data={data} client={client} demo={demo} notify={notify} />}
           {view === 'platforms' && <Platforms data={data} actor={actor} action={action} />}
-          {view === 'workflows' && <Workflows data={data} actor={actor} action={action} demo={demo} />}
+          {view === 'workflows' && <Workflows data={data} actor={actor} action={action} demo={demo} client={client} />}
           {view === 'recovery' && <Recovery data={data} client={client} actor={actor} action={action} demo={demo} />}
           {controlViews.has(view) && <ControlWorkspace view={view as ControlView} data={control} bridge={data} client={client} demo={demo} actor={actor} user={user} notify={notify} refresh={() => refreshControl()} />}
           {control.errors.length > 0 && controlViews.has(view) && <div className="control-errors"><CircleAlert size={15} />Some control-plane data could not be loaded. Check your assigned role and API logs.</div>}
@@ -366,8 +367,8 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-heading"><h2>{title}</h2><button className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={20} /></button></div>{children}</section></div>
 }
 
-function Workflows({ data, actor, action, demo }: { data: BridgeData; actor: string; action: (path: string, body: unknown, success: string) => Promise<Record<string, unknown> | null>; demo: boolean }) {
-  const [modal, setModal] = useState<'record' | 'import' | null>(null)
+function Workflows({ data, actor, action, demo, client }: { data: BridgeData; actor: string; action: (path: string, body: unknown, success: string) => Promise<Record<string, unknown> | null>; demo: boolean; client: BridgeClient | null }) {
+  const [modal, setModal] = useState<'record' | 'import' | 'browser' | null>(null)
   const [selected, setSelected] = useState<Workflow | null>(null)
   const [filter, setFilter] = useState('')
   const shown = data.workflows.filter((item) => `${item.platform} ${item.name} ${item.status}`.toLowerCase().includes(filter.toLowerCase()))
@@ -376,12 +377,13 @@ function Workflows({ data, actor, action, demo }: { data: BridgeData; actor: str
     if (result && demo) setSelected(null)
   }
   return <>
-    <div className="page-heading"><div><p className="overline">UI AUTOMATION / GOVERNANCE</p><h1>Workflow registry</h1><p>Immutable versions, replay evidence, human approval, and controlled rollout.</p></div><div className="heading-actions"><button className="secondary-button compact" onClick={() => setModal('import')}><Upload size={16} />Import Codegen</button><button className="primary-button compact" onClick={() => setModal('record')}><Plus size={16} />New recording</button></div></div>
+    <div className="page-heading"><div><p className="overline">UI AUTOMATION / GOVERNANCE</p><h1>Workflow registry</h1><p>Immutable versions, replay evidence, human approval, and controlled rollout.</p></div><div className="heading-actions"><button className="secondary-button compact" onClick={() => setModal('import')}><Upload size={16} />Import Codegen</button><button className="secondary-button compact" onClick={() => setModal('record')}><Plus size={16} />New recording</button><button className="primary-button compact" onClick={() => setModal('browser')} disabled={demo || !client}><Play size={16} />Record in browser</button></div></div>
     <div className="governance-line"><span><Check size={14} />Record</span><i /><span><Check size={14} />Replay validate</span><i /><span><LockKeyhole size={14} />Human approval</span><i /><span><Activity size={14} />Canary</span><i /><span><Zap size={14} />Activate</span></div>
     <div className="toolbar"><label className="search-box"><Search size={16} /><input value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter platform, workflow, or status" /></label><Badge tone={data.capabilities.temporal.enabled ? 'cyan' : 'neutral'}><Clock3 size={12} />Temporal {data.capabilities.temporal.enabled ? 'enabled' : 'disabled'}</Badge></div>
     <section className="workflow-table"><table><thead><tr><th>Workflow</th><th>Version</th><th>Replay evidence</th><th>Status</th><th>Last changed</th><th><span className="sr-only">Actions</span></th></tr></thead><tbody>{shown.map((workflow) => <tr key={workflow.workflow_id}><td><button className="workflow-name" onClick={() => setSelected(workflow)}><strong>{workflow.platform}/{workflow.name}</strong><code>{workflow.workflow_id.slice(0, 8)}</code></button></td><td>v{workflow.version}</td><td><span className={workflow.successful_replays >= workflow.required_successful_replays ? 'evidence-good' : ''}>{workflow.successful_replays}/{workflow.required_successful_replays} successful</span>{workflow.replay_failures > 0 && <small className="failure-text">{workflow.replay_failures} failures</small>}</td><td><Badge tone={workflow.status === 'active' ? 'green' : workflow.status === 'canary' ? 'amber' : workflow.status === 'validated' ? 'cyan' : 'neutral'}>{statusLabels[workflow.status]}</Badge></td><td>{formatTime(workflow.updated_at)}</td><td><button className="row-action" onClick={() => setSelected(workflow)} aria-label={`Manage ${workflow.name}`}><ChevronRight size={17} /></button></td></tr>)}</tbody></table>{!shown.length && <EmptyState icon={GitBranch} title="No workflows found" text="Create a governed recording or import Playwright Codegen." action="New recording" onAction={() => setModal('record')} />}</section>
     <p className="page-note"><ShieldCheck size={15} />OpenRPA robots run OpenRPA-native workflows through durable jobs. This registry governs Playwright browser workflows; it does not convert OpenRPA recordings into Playwright code.</p>
     {modal === 'record' && <RecordingModal data={data} actor={actor} action={action} onClose={() => setModal(null)} />}
+    {modal === 'browser' && client && <BrowserRecorder client={client} platforms={data.platforms.map(p => p.name)} onClose={() => setModal(null)} />}
     {modal === 'import' && <ImportModal data={data} actor={actor} action={action} onClose={() => setModal(null)} />}
     {selected && <Modal title={`${selected.platform}/${selected.name} · v${selected.version}`} onClose={() => setSelected(null)}>
       <div className="workflow-modal-status"><Badge tone={selected.status === 'active' ? 'green' : 'cyan'}>{statusLabels[selected.status]}</Badge><span>{selected.steps.length} actions · {selected.verify.length} verification steps</span></div>

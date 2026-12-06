@@ -714,6 +714,10 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
     if hasattr(runtime, "control_plane"):
         app.include_router(create_control_router(runtime, access))
 
+    # In-console browser recorder (Workflows -> Record in browser)
+    from .recorder import create_recorder_router
+    app.include_router(create_recorder_router(runtime, access, workflows))
+
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
         FastAPIInstrumentor.instrument_app(app)

@@ -84,6 +84,14 @@ export class BridgeClient {
     return payload as T
   }
 
+  /** WebSocket address for a live API path (same host as the API). */
+  wsUrl(path: string) {
+    const base = this.baseUrl || window.location.origin
+    return base.replace(/^http/, 'ws') + path
+  }
+  /** First WebSocket message: API-key users authenticate here, never in the URL; Keycloak users use their cookie. */
+  wsHello(): Record<string, string> { return this.apiKey ? { api_key: this.apiKey } : {} }
+
   get<T = Record<string, any>>(path: string) { return this.request<T>(path) }
   post<T = Record<string, any>>(path: string, body: unknown = {}) {
     return this.request<T>(path, { method: 'POST', body: JSON.stringify(body) })
