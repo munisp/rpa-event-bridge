@@ -1133,3 +1133,15 @@ details pre { max-height: 280px; margin: 0; padding: 16px 20px; overflow: auto; 
 .rec-done h2 { margin: 0; }
 @media (max-width: 900px) { .rec-body { grid-template-columns: minmax(0, 1fr); } .rec-steps { border-left: 0; border-top: 1px solid var(--border); max-height: 40vh; } }
 .rec-hint { display: block; margin-top: 4px; font-weight: 400; color: var(--muted, #64748b); font-size: 13px; }
+.wf-steps { margin: 0 22px 20px; }
+.wf-steps h3 { margin: 0 0 10px; font-size: 13px; }
+.wf-steps ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 320px; overflow-y: auto; }
+.wf-steps li { display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--line, #e2e8f0); border-radius: 8px; min-width: 0; }
+.wf-steps li > div { min-width: 0; }
+.wf-steps li.wf-check { border-style: dashed; }
+.wf-steps p { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.wf-num { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 600 11px var(--font-mono, monospace); background: var(--surface-2, #f1f5f9); }
+.wf-target { color: var(--muted, #64748b); }
+.wf-value, .wf-meta { margin-top: 3px !important; color: var(--muted, #64748b); font-size: 12px !important; }
+.wf-value code { font-size: 12px; }
+.wf-tag { display: inline-block; margin-right: 6px; padding: 1px 6px; border-radius: 4px; font: 600 10px var(--font-mono, monospace); text-transform: uppercase; background: var(--surface-2, #f1f5f9); }

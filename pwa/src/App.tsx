@@ -388,6 +388,7 @@ function Workflows({ data, actor, action, demo, client }: { data: BridgeData; ac
     {selected && <Modal title={`${selected.platform}/${selected.name} · v${selected.version}`} onClose={() => setSelected(null)}>
       <div className="workflow-modal-status"><Badge tone={selected.status === 'active' ? 'green' : 'cyan'}>{statusLabels[selected.status]}</Badge><span>{selected.steps.length} actions · {selected.verify.length} verification steps</span></div>
       <dl className="detail-grid"><div><dt>Created by</dt><dd>{selected.created_by}</dd></div><div><dt>Approved by</dt><dd>{selected.approved_by || 'Pending approval'}</dd></div><div><dt>Successful replays</dt><dd>{selected.successful_replays}/{selected.required_successful_replays}</dd></div><div><dt>Replay failures</dt><dd>{selected.replay_failures}</dd></div></dl>
+      <WorkflowSteps steps={selected.steps} verify={selected.verify} />
       {selected.last_replay_error && <div className="error-detail"><span>Last replay error</span><code>{selected.last_replay_error}</code></div>}
       {selected.status === 'draft' && <div className="evidence-actions"><p>Record evidence from an isolated replay. A failed replay resets consecutive successes and revokes approval.</p><div><button className="secondary-button" onClick={() => void action(`/api/v1/workflows/${selected.workflow_id}/replay-evidence`, { successful: false, detail: 'Operator-recorded failed replay' }, 'Failed replay recorded')}><CircleAlert size={15} />Record failure</button><button className="primary-button" onClick={() => void action(`/api/v1/workflows/${selected.workflow_id}/replay-evidence`, { successful: true, detail: 'Operator-confirmed isolated replay' }, 'Successful replay recorded')}><Check size={15} />Record success</button></div></div>}
       <div className="modal-actions">
@@ -592,3 +593,41 @@ function EmptyState({ icon: Icon, title, text, action, onAction }: { icon: typeo
 }
 
 export default App
+
+const ACTION_WORDS: Record<string, string> = {
+  goto: 'Open', click: 'Click', fill: 'Type into', press: 'Press key in', select_option: 'Choose in',
+  wait_for_selector: 'Wait for', wait_for_url: 'Wait until the address is', wait_for_timeout: 'Wait',
+  assert_text: 'Check the page shows', screenshot: 'Take a screenshot',
+}
+
+/** Where a recorded step acts, in plain words ("button “Log in”", "field “Email”"). */
+function stepTarget(step: Record<string, unknown>): string {
+  const str = (key: string) => (typeof step[key] === 'string' && step[key] ? String(step[key]) : '')
+  if (str('label')) return `field “${str('label')}”`
+  if (str('role')) return `${str('role')}${str('name') ? ` “${str('name')}”` : ''}`
+  if (str('placeholder')) return `field “${str('placeholder')}”`
+  if (str('text')) return `“${str('text')}”`
+  if (str('test_id')) return `test id ${str('test_id')}`
+  if (str('selector')) return str('selector')
+  return ''
+}
+
+function WorkflowSteps({ steps, verify }: { steps: Record<string, unknown>[]; verify: Record<string, unknown>[] }) {
+  const rows = [...steps.map(step => ({ step, check: false })), ...verify.map(step => ({ step, check: true }))]
+  if (!rows.length) return null
+  return <section className="wf-steps" aria-label="Workflow steps"><h3>Steps</h3><ol>
+    {rows.map(({ step, check }, index) => {
+      const action = String(step.action || '')
+      const target = action === 'goto' || action === 'wait_for_url' ? String(step.url || '') : stepTarget(step)
+      const value = step.value !== undefined && step.value !== null && step.value !== '' ? String(step.value) : ''
+      const fallbacks = Array.isArray(step.selector_candidates) ? step.selector_candidates.length : 0
+      return <li key={index} className={check ? 'wf-check' : ''}>
+        <span className="wf-num">{index + 1}</span>
+        <div><p>{check && <span className="wf-tag">Check</span>}<strong>{ACTION_WORDS[action] || action}</strong> {target && <span className="wf-target">{target}</span>}
+          {action === 'wait_for_timeout' && step.timeout_ms ? ` ${Number(step.timeout_ms) / 1000} s` : ''}</p>
+          {value && <p className="wf-value">{action === 'press' ? 'Key' : 'Value'}: <code>{value}</code></p>}
+          {fallbacks > 0 && <p className="wf-meta">{fallbacks} backup locator{fallbacks > 1 ? 's' : ''} if the page changes</p>}</div>
+      </li>
+    })}
+  </ol></section>
+}
