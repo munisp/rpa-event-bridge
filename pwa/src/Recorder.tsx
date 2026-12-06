@@ -9,7 +9,8 @@ const SPECIAL = new Set(['Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'Arrow
 
 /** Record a workflow by using a real browser that runs on the bridge, shown live here. */
 export default function BrowserRecorder({ client, platforms, onClose }: { client: BridgeClient; platforms: string[]; onClose: () => void }) {
-  const [platform, setPlatform] = useState(platforms[0] || '')
+  const [platform, setPlatform] = useState('')
+  const [platformTouched, setPlatformTouched] = useState(false)
   const [name, setName] = useState('')
   const [url, setUrl] = useState('https://')
   const [reuse, setReuse] = useState(true)
@@ -17,6 +18,12 @@ export default function BrowserRecorder({ client, platforms, onClose }: { client
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [done, setDone] = useState<Record<string, any> | null>(null)
+
+  function changeUrl(value: string) {
+    setUrl(value)
+    if (!platformTouched) setPlatform(appFromUrl(value))
+  }
+  const isNew = platform.length > 1 && !platforms.includes(platform)
 
   async function start(event: React.FormEvent) {
     event.preventDefault(); setError(''); setBusy(true)
@@ -35,9 +42,12 @@ export default function BrowserRecorder({ client, platforms, onClose }: { client
   if (!session) return <Overlay title="Record in browser" onClose={onClose}>
     <form className="rec-start" onSubmit={start}>
       <p>A browser opens on the bridge and is shown here. Use it as you normally would: every click, typed field and choice becomes a step. Password fields are never saved as text.</p>
-      <label>App (platform)<select value={platform} onChange={e => setPlatform(e.target.value)} required>{platforms.map(p => <option key={p}>{p}</option>)}</select></label>
+      <label>Start address<input value={url} onChange={e => changeUrl(e.target.value)} type="url" pattern="https?://.+" placeholder="https://any-website.com" required /></label>
+      <label>App<input value={platform} list="rec-apps" required pattern="[a-z][a-z0-9_]{1,63}" title="Lower-case letters, digits and _"
+        onChange={e => { setPlatformTouched(true); setPlatform(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_')) }} placeholder="filled in from the address" />
+        <datalist id="rec-apps">{platforms.map(p => <option key={p} value={p} />)}</datalist>
+        <small className="rec-hint">{isNew ? `New app: "${platform}" will be added to the bridge when you start.` : platform ? 'Existing app: its saved sign-in is reused.' : 'Any website works. Pick a name to group its workflows and sign-in.'}</small></label>
       <label>Workflow name<input value={name} onChange={e => setName(e.target.value)} pattern="[a-zA-Z0-9_-]+" placeholder="e.g. open_emails" required /></label>
-      <label>Start address<input value={url} onChange={e => setUrl(e.target.value)} type="url" pattern="https?://.+" required /></label>
       <label className="check-label"><input type="checkbox" checked={reuse} onChange={e => setReuse(e.target.checked)} />Start signed in, if a session was kept for this app</label>
       {error && <p className="form-error"><CircleAlert size={15} />{error}</p>}
       <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button className="primary-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <Play size={16} />}Open browser</button></div>
@@ -150,6 +160,18 @@ function LiveRecorder({ client, initial, onSaved, onClose }: { client: BridgeCli
       </aside>
     </div>
   </div>
+}
+
+/** "https://app.hubspot.com/x" -> "hubspot", "https://www.resend.com" -> "resend", "http://rpa-redmine:3000" -> "rpa_redmine". */
+export function appFromUrl(value: string): string {
+  let host = ''
+  try { host = new URL(value).hostname.toLowerCase() } catch { return '' }
+  if (!host || /^[0-9.]+$/.test(host)) return ''
+  const parts = host.split('.').filter(p => !['www', 'app', 'apps', 'dashboard', 'portal', 'my', 'web', 'login', 'auth', 'console', 'admin'].includes(p))
+  const twoPartTld = parts.length >= 3 && ['co', 'com', 'org', 'net', 'gov', 'ac', 'edu'].includes(parts[parts.length - 2])
+  const main = parts.length === 1 ? parts[0] : parts[parts.length - (twoPartTld ? 3 : 2)] || parts[0]
+  const name = (main || '').replace(/[^a-z0-9_]/g, '_').replace(/^[^a-z]+/, '').slice(0, 64)
+  return name.length > 1 ? name : ''
 }
 
 function Overlay({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {

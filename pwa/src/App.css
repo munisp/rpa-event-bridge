@@ -1132,3 +1132,4 @@ details pre { max-height: 280px; margin: 0; padding: 16px 20px; overflow: auto; 
 .rec-done { display: grid; gap: 12px; justify-items: start; }
 .rec-done h2 { margin: 0; }
 @media (max-width: 900px) { .rec-body { grid-template-columns: minmax(0, 1fr); } .rec-steps { border-left: 0; border-top: 1px solid var(--border); max-height: 40vh; } }
+.rec-hint { display: block; margin-top: 4px; font-weight: 400; color: var(--muted, #64748b); font-size: 13px; }

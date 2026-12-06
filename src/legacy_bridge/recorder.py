@@ -24,7 +24,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
-from .config import BrowserStep
+import json
+import os
+
+from .config import BrowserStep, CircuitBreakerConfig, PlatformConfig
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +35,65 @@ VIEWPORT = {"width": 1280, "height": 800}
 MAX_SESSIONS = 2
 IDLE_SECONDS = 15 * 60
 SESSION_DIR = Path("artifacts") / "recordings"
+# Apps first recorded in the console (not in the config file) are kept here and loaded at start-up.
+PLATFORMS_FILE = SESSION_DIR / "platforms.json"
+APP_NAME = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+
+
+def new_platform_config() -> PlatformConfig:
+    """Gentle defaults for an app added from the console: check once a minute, one browser, back off after 3 failures."""
+    return PlatformConfig(
+        poll_interval_seconds=60, adaptive_polling=True, max_poll_interval_seconds=300, polling_jitter_seconds=5,
+        max_concurrency=1, metadata={"added_by": "console recorder"},
+        circuit_breaker=CircuitBreakerConfig(enabled=True, failure_threshold=3, recovery_timeout_seconds=300),
+    )
+
+
+def load_saved_platforms(config: Any, path: Path = PLATFORMS_FILE) -> list[str]:
+    """Add apps saved by the recorder to config.platforms (in place, so every holder of the dict sees them).
+    An app named in the config file keeps its own settings, unless it is only an implicit default."""
+    try:
+        saved = json.loads(path.read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log.warning("Could not read %s: %s", path, exc)
+        return []
+    added = []
+    for name, raw in saved.items():
+        if not APP_NAME.match(name):
+            continue
+        current = config.platforms.get(name)
+        if current is None or current == PlatformConfig():
+            try:
+                config.platforms[name] = PlatformConfig(**raw)
+                added.append(name)
+            except Exception as exc:  # noqa: BLE001 - a bad entry must not stop the bridge
+                log.warning("Skipping saved app %s: %s", name, exc)
+    return added
+
+
+def ensure_platform(config: Any, name: str, path: Path = PLATFORMS_FILE) -> bool:
+    """Make sure `name` is a usable app; create and save it if new. Returns True when it was created."""
+    if not APP_NAME.match(name):
+        raise HTTPException(status_code=422, detail="App names use lower-case letters, digits and _ (start with a letter)")
+    current = config.platforms.get(name)
+    if current is not None:
+        if not current.enabled:
+            raise HTTPException(status_code=409, detail=f"App {name} is switched off in the bridge settings")
+        return False
+    platform = new_platform_config()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    saved[name] = platform.model_dump(mode="json")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(saved, indent=2, sort_keys=True))
+    os.replace(tmp, path)
+    config.platforms[name] = platform
+    return True
 _SENSITIVE_HINT = re.compile(r"pass(word)?|secret|token|api[\s_-]?key|otp|one[_-]?time|pin\b|cvv|card", re.I)
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _KEYS = {
@@ -137,7 +199,7 @@ CAPTURE_SCRIPT = r"""
 
 
 class RecorderStartRequest(BaseModel):
-    platform: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    platform: str = Field(min_length=2, max_length=64)   # checked by ensure_platform (clear message)
     name: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", max_length=100)
     url: str = Field(pattern=r"^https?://", max_length=2000)
     reuse_session: bool = True
@@ -257,9 +319,10 @@ class RecorderManager:
         return session
 
     async def start(self, body: RecorderStartRequest, actor: str) -> RecorderSession:
-        platforms = getattr(self.runtime.config, "platforms", {})
-        if body.platform not in platforms or not platforms[body.platform].enabled:
-            raise HTTPException(status_code=409, detail=f"Unknown or disabled platform: {body.platform}")
+        if ensure_platform(self.runtime.config, body.platform):
+            log.info("New app %s added from the console recorder by %s", body.platform, actor)
+            with contextlib.suppress(Exception):
+                await self.runtime.store.audit("platform", body.platform, "added_in_console", {"actor": actor})
         live = [s for s in self.sessions.values() if not s.closed]
         if len(live) >= MAX_SESSIONS:
             raise HTTPException(status_code=429, detail="Too many recordings are open; stop one first")
@@ -437,6 +500,9 @@ def create_recorder_router(runtime: Any, access: Any, workflows: Any, router: An
     # Pass the FastAPI app as `router` to register the routes on it directly: FastAPI 0.141's
     # include_router adds an _IncludedRouter entry that OpenTelemetry's route lookup cannot read (500).
     router = router if router is not None else APIRouter()
+    loaded = load_saved_platforms(runtime.config)
+    if loaded:
+        log.info("Loaded apps added in the console: %s", ", ".join(sorted(loaded)))
     manager = RecorderManager(runtime, workflows)
     record_roles = Depends(access.require("developer"))
 

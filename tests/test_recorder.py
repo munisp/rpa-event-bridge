@@ -44,3 +44,45 @@ def test_repeated_fill_of_one_field_keeps_last_value():
     add_captured(steps, CapturedStep(BrowserStep(action="fill", label="Email", value="ab"), "x"))
     add_captured(steps, CapturedStep(BrowserStep(action="fill", label="Name", value="z"), "y"))
     assert [s.step.value for s in steps] == ["ab", "z"]
+
+
+class _Cfg:
+    def __init__(self, platforms):
+        self.platforms = platforms
+
+
+def test_new_app_is_created_saved_and_reloaded(tmp_path):
+    from fastapi import HTTPException
+    from legacy_bridge.config import PlatformConfig
+    from legacy_bridge.recorder import ensure_platform, load_saved_platforms
+
+    path = tmp_path / "platforms.json"
+    cfg = _Cfg({"redmine": PlatformConfig(max_concurrency=1)})
+    assert ensure_platform(cfg, "hubspot", path) is True
+    assert cfg.platforms["hubspot"].max_concurrency == 1 and cfg.platforms["hubspot"].circuit_breaker.enabled
+    assert ensure_platform(cfg, "hubspot", path) is False          # second time: already there
+    assert ensure_platform(cfg, "redmine", path) is False          # config-file app untouched
+    assert "redmine" not in path.read_text()
+
+    fresh = _Cfg({"hubspot": PlatformConfig()})                    # implicit default from a route is replaced
+    assert load_saved_platforms(fresh, path) == ["hubspot"]
+    assert fresh.platforms["hubspot"].poll_interval_seconds == 60
+
+    explicit = _Cfg({"hubspot": PlatformConfig(max_concurrency=4)})  # explicit config-file settings win
+    assert load_saved_platforms(explicit, path) == []
+    assert explicit.platforms["hubspot"].max_concurrency == 4
+
+    for bad in ("HubSpot", "1abc", "a", "has-dash", "x" * 70):
+        with pytest.raises(HTTPException):
+            ensure_platform(cfg, bad, path)
+    cfg.platforms["off"] = PlatformConfig(enabled=False)
+    with pytest.raises(HTTPException):
+        ensure_platform(cfg, "off", path)
+
+
+def test_missing_or_broken_saved_file_is_harmless(tmp_path):
+    from legacy_bridge.recorder import load_saved_platforms
+    cfg = _Cfg({})
+    assert load_saved_platforms(cfg, tmp_path / "none.json") == []
+    (tmp_path / "bad.json").write_text("{not json")
+    assert load_saved_platforms(cfg, tmp_path / "bad.json") == [] and cfg.platforms == {}
