@@ -389,6 +389,13 @@ class SourcePublisher:
                 event = event.filtered(owned_fields)
             previous = await self.store.get_snapshot(system, observation.record_id)
             if previous and previous.version == event.source_version and previous.fingerprint == event.fingerprint:
+                # The record is unchanged. If a bridge write of these same values is still
+                # waiting for its echo, that echo will never come (the write changed nothing),
+                # so clear it now; otherwise a person later setting these values would be
+                # taken for the echo and dropped (B8).
+                await self.store.consume_write_echo(
+                    system, observation.record_id, event.fingerprint, self.processing.echo_suppression_minutes
+                )
                 for ledger_route in ledger_routes:
                     await self._record(ledger_route, event, "duplicate")
                 await adapter.acknowledge(observation)
