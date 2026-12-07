@@ -181,8 +181,13 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
     approver = Depends(access.require("approver"))
 
     async def call(operation):
+        from pydantic import ValidationError
         try:
             return await operation
+        except ValidationError as exc:
+            # a ValueError subclass: bad input is a 422 with readable field problems, not a 409 conflict
+            problems = "; ".join(f"{'.'.join(str(p) for p in err['loc']) or 'body'}: {err['msg']}" for err in exc.errors())
+            raise HTTPException(status_code=422, detail=f"Invalid {exc.title}: {problems}") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -244,8 +249,11 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
         values["created_by"] = access.actor(principal, rule.created_by)
         if rule.channel in {"webhook", "slack", "teams"}:
             # Validate scheme/allowlist without sending or revealing a secret destination.
-            control.notifications._url(rule)
-        return (await control.save_notification_rule(**values)).model_dump(mode="json")
+            try:
+                control.notifications._url(rule)
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return (await call(control.save_notification_rule(**values))).model_dump(mode="json")
 
     @router.get("/notifications/deliveries", dependencies=[viewer])
     async def notification_deliveries():
@@ -263,6 +271,8 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
     @router.post("/actions/rules", dependencies=[developer])
     async def save_action_rule(rule: ActionRule, principal: Principal = developer):
         values = rule.model_dump(exclude={"created_by", "approved_by", "status"})
+        if "version" not in rule.model_fields_set:
+            values.pop("version", None)          # the model defaults to 1; a new draft takes the next free version
         item = await call(control.save_action_rule(access.actor(principal, rule.created_by), **values))
         return item.model_dump(mode="json")
 
@@ -356,7 +366,7 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
             raise HTTPException(status_code=422, detail="entry_point must be a versioned module:Class manifest reference")
         manifest["created_by"] = access.actor(principal, str(manifest.get("created_by", "")))
         # Registration stores metadata only. Connector code is never imported or executed by this endpoint.
-        return (await control.register_connector(**manifest)).model_dump(mode="json")
+        return (await call(control.register_connector(**manifest))).model_dump(mode="json")
 
     @router.get("/templates", dependencies=[viewer])
     async def templates():

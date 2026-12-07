@@ -1155,3 +1155,22 @@ details pre { max-height: 280px; margin: 0; padding: 16px 20px; overflow: auto; 
 .wf-video figcaption { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
 .wf-video video { display: block; width: 100%; border-radius: 8px; background: #000; }
 .wf-video-note { margin: 0 22px 14px; font-size: 12px; color: var(--muted); }
+
+/* Run replay with the saved sign-in */
+.wf-replay { margin: 0 22px 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; }
+.wf-replay-head { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; }
+.wf-replay-head h3 { margin: 0 0 4px; font-size: 13px; }
+.wf-replay-head p { margin: 0; font-size: 12px; color: var(--muted); max-width: 60ch; }
+.wf-replay-head button { flex: none; }
+.wf-replay-error { margin: 10px 0 0; font-size: 12px; color: #f87171; }
+.wf-replay-run { margin-top: 12px; padding: 10px 12px; border-radius: 8px; border-left: 3px solid var(--muted); background: rgba(127,127,127,.08); }
+.wf-replay-run.good { border-left-color: #22c55e; }
+.wf-replay-run.bad { border-left-color: #f87171; }
+.wf-replay-run.busy { border-left-color: #38bdf8; }
+.wf-replay-status { margin: 0 0 4px; font-size: 13px; }
+.wf-replay-meta { margin: 0; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.wf-replay-docs { list-style: none; margin: 10px 0 0; padding: 0; }
+.wf-replay-docs li { display: flex; gap: 8px; font-size: 12px; margin-bottom: 6px; }
+.wf-replay-docs li span, .wf-replay-docs li p { color: var(--muted); }
+.wf-replay-docs li p { margin: 2px 0 0; }
+.wf-replay-run video { display: block; width: 100%; margin-top: 10px; border-radius: 8px; background: #000; }

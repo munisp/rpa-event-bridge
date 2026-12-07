@@ -32,10 +32,17 @@ export default function BrowserRecorder({ client, platforms, onClose }: { client
     finally { setBusy(false) }
   }
 
+  if (done?.sign_in_only) return <Overlay title="Sign-in saved" onClose={onClose}>
+    <div className="rec-done"><KeyRound size={28} /><h2>{String(done.platform)}</h2>
+      <p>The signed-in session for <strong>{String(done.platform)}</strong> is kept on the bridge, readable only by it. New recordings and <strong>Run replay</strong> for this app start signed in. No password is stored: only the session the app gave the browser.</p>
+      <p>If the app ends the session, a replay says so, and you sign in here once more.</p>
+      <button className="primary-button" onClick={onClose}>Back to Workflows</button></div>
+  </Overlay>
+
   if (done) return <Overlay title="Recording saved" onClose={onClose}>
     <div className="rec-done"><Check size={28} /><h2>{String(done.workflow?.platform)}/{String(done.workflow?.name)} v{String(done.workflow?.version)}</h2>
       <p>Saved as a <strong>draft</strong> in Workflows with {Array.isArray(done.workflow?.steps) ? done.workflow.steps.length : 0} steps.{done.session_state ? ' The signed-in browser session was kept for this app, so the robot can replay without signing in again.' : ''}{done.videos ? ' A video of the session is kept with it: open the workflow to watch it.' : ''}</p>
-      <p>Next: open it in Workflows, run <strong>Replay validate</strong>, then <strong>Approve</strong> and <strong>Activate</strong>.</p>
+      <p>Next: open it in Workflows and use <strong>Run replay</strong> (it starts with the saved sign-in), then <strong>Approve</strong> and <strong>Activate</strong>.</p>
       <button className="primary-button" onClick={onClose}>Back to Workflows</button></div>
   </Overlay>
 
@@ -121,6 +128,12 @@ function LiveRecorder({ client, initial, onSaved, onClose }: { client: BridgeCli
     } catch (exc) { setNotice(exc instanceof Error ? exc.message : String(exc)) }
     finally { setSaving(false) }
   }
+  async function saveSignIn() {
+    setSaving(true); setNotice('')
+    try { onSaved(await client.post(`/api/v1/recorder/${id}/stop`, { sign_in_only: true })) }
+    catch (exc) { setNotice(exc instanceof Error ? exc.message : String(exc)) }
+    finally { setSaving(false) }
+  }
   async function cancel() {
     try { await client.post(`/api/v1/recorder/${id}/cancel`, {}) } catch { /* already gone */ }
     onClose()
@@ -135,6 +148,7 @@ function LiveRecorder({ client, initial, onSaved, onClose }: { client: BridgeCli
       <form className="rec-address" onSubmit={e => { e.preventDefault(); send({ type: 'navigate', url: address }) }}><input value={address} onChange={e => setAddress(e.target.value)} aria-label="Address" /></form>
       <button className="icon-button" onClick={() => setWide(w => !w)} aria-label={wide ? 'Show steps' : 'Full width'} title={wide ? 'Show steps' : 'Full width (hide steps)'}>{wide ? <Minimize2 size={17} /> : <Maximize2 size={17} />}</button>
       <button className="secondary-button compact" onClick={() => void cancel()}><X size={16} />Discard</button>
+      <button className="secondary-button compact" onClick={() => void saveSignIn()} disabled={saving || status === 'connecting'} title="Keep only the signed-in session for this app; no workflow is saved"><KeyRound size={15} />Save sign-in only</button>
       <button className="primary-button compact" onClick={() => void save()} disabled={saving || status === 'connecting'}>{saving ? <LoaderCircle className="spin" size={16} /> : <Square size={14} />}Stop &amp; save</button>
     </header>
     {notice && <p className="rec-notice"><CircleAlert size={15} />{notice}</p>}

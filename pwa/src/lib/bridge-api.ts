@@ -26,7 +26,7 @@ export interface BridgeData {
   capabilities: { version: string; workflow_replay: boolean; console: boolean; temporal: { enabled: boolean }; oidc?: boolean; notifications?: boolean; promotion?: boolean; capture_modes?: string[]; robot_modes?: string[] }
   counts: { event_count: number; transition_count: number }
 }
-export interface AuthUser { subject: string; roles: string[]; auth_type: string; csrf_token?: string }
+export interface AuthUser { subject: string; name?: string; roles: string[]; auth_type: string; csrf_token?: string }
 export type ControlRecord = Record<string, any>
 export interface LiveEvent {
   sequence: number; event_type: string; platform: string; route: string

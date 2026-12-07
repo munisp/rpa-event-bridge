@@ -304,6 +304,7 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
         browser = "text/html" in request.headers.get("accept", "")
         response: Response = RedirectResponse(url="/console/", status_code=303) if browser else JSONResponse({})
         principal = await access.complete_login(request, response, code, state)
+        await remember_person(principal)
         if browser:
             return response
         result = JSONResponse({
@@ -319,9 +320,24 @@ def create_api(runtime: BridgeRuntime, api_key: str | None = None) -> FastAPI:
     @app.get("/api/v1/auth/me", include_in_schema=False)
     async def auth_me(principal=auth_roles):
         return {
-            "subject": principal.subject, "roles": list(principal.roles),
+            "subject": principal.subject, "name": principal.name, "roles": list(principal.roles),
             "auth_type": principal.auth_type, "csrf_token": principal.csrf,
         }
+
+    # Audit fields keep the stable OIDC subject (a UUID); the console shows people by name through this directory,
+    # filled at each sign-in. Display only: approvals still compare subjects.
+    async def remember_person(principal) -> None:
+        if principal.name and hasattr(runtime, "control_plane"):
+            try:
+                await runtime.control_plane.store.put("person", principal.subject, {"subject": principal.subject, "name": principal.name})
+            except Exception:
+                pass  # a missing display name must never block a sign-in
+
+    @app.get("/api/v1/auth/people", include_in_schema=False)
+    async def auth_people(principal=auth_roles):
+        await remember_person(principal)
+        people = await runtime.control_plane.store.list("person", 1000) if hasattr(runtime, "control_plane") else []
+        return {"items": {item["subject"]: item["name"] for item in people if item.get("subject") and item.get("name")}}
 
     @app.post("/api/v1/auth/logout", include_in_schema=False)
     async def auth_logout(response: Response, principal=auth_roles):
@@ -746,6 +762,9 @@ class APIServer:
             log_config=None,
             access_log=False,
             server_header=False,
+            # Gateways (APISIX/nginx) keep idle upstream connections for 60 s and never retry a POST, so a
+            # shorter server keep-alive (uvicorn's default is 5 s) intermittently fails saves with 502.
+            timeout_keep_alive=75,
         )
         self.server = uvicorn.Server(server_config)
         self.task: asyncio.Task | None = None

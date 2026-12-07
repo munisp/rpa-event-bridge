@@ -21,6 +21,8 @@ class Principal:
     roles: tuple[str, ...]
     auth_type: str
     csrf: str = ""
+    # Display name only (preferred_username). Never used for permission or separation-of-duty checks: the subject is.
+    name: str = ""
 
     @property
     def is_admin(self) -> bool:
@@ -87,14 +89,15 @@ class AccessManager:
         roles = self._roles(claims.get(self.config.oidc.role_claim))
         if not roles:
             raise HTTPException(status_code=403, detail="No bridge role is assigned")
-        return Principal(str(claims["sub"]), roles, "oidc")
+        name = claims.get("preferred_username") or claims.get("name") or claims.get("email") or ""
+        return Principal(str(claims["sub"]), roles, "oidc", name=str(name)[:200])
 
     def issue_session(self, principal: Principal) -> tuple[str, str]:
         import jwt
         csrf = secrets.token_urlsafe(24)
         now = int(time.time())
         token = jwt.encode({
-            "sub": principal.subject, "roles": list(principal.roles), "csrf": csrf,
+            "sub": principal.subject, "roles": list(principal.roles), "csrf": csrf, "name": principal.name,
             "iat": now, "exp": now + self.config.oidc.session_hours * 3600,
         }, self._session_secret, algorithm="HS256")
         return token, csrf
@@ -106,7 +109,7 @@ class AccessManager:
             roles = self._roles(claims.get("roles"))
             if not roles:
                 raise ValueError("No roles")
-            return Principal(str(claims["sub"]), roles, "session", str(claims["csrf"]))
+            return Principal(str(claims["sub"]), roles, "session", str(claims["csrf"]), str(claims.get("name", "")))
         except Exception as exc:
             raise HTTPException(status_code=401, detail="Invalid or expired session") from exc
 
@@ -192,4 +195,4 @@ class AccessManager:
             httponly=True, secure=config.cookie_secure, samesite="strict", path="/",
         )
         response.headers["X-CSRF-Token"] = csrf
-        return Principal(principal.subject, principal.roles, "session", csrf)
+        return Principal(principal.subject, principal.roles, "session", csrf, principal.name)

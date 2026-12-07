@@ -422,7 +422,7 @@ async def test_api_intake_policy_secure_content_and_async_sdk(document_runtime, 
         assert intake.json()["status"] == "queued"
         triggers = await client.get("/api/v1/control/documents/triggers")
         assert triggers.json()["items"] == [{"source": "custom_app", "event_type": "document.uploaded",
-                                             "result_event_type": "document.analyzed"}]
+                                             "result_event_type": "document.analyzed", "defaults": {}}]
         # any registered platform name passes validation; one without a trigger is refused by the server
         untriggered = await client.post("/api/v1/control/documents/intake", json={
             "source": "supplier_invoices", "record_id": "C-NT", "event_id": "no-trigger",

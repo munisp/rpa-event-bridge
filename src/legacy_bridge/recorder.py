@@ -183,10 +183,28 @@ CAPTURE_SCRIPT = r"""
     return actionable || el;
   };
   const send = msg => { try { window.__rpaRecord(msg); } catch (_) {} };
+  // A link to a PDF (or a click on an embedded PDF viewer) is recorded as "save the document", not as a click
+  const PDF_URL = /\.pdf([?#]|$)|\/attachments\/download\//i;
+  const documentOf = el => {
+    const a = el.closest('a[href]');
+    // e.g. Redmine shows "INV-3107.pdf" linking to /attachments/1 (a view page that links the file)
+    if (a && (PDF_URL.test(a.getAttribute('href')) || /\.pdf$/i.test(clean(a.innerText)) || a.hasAttribute('download') || (a.getAttribute('type') || '').toLowerCase() === 'application/pdf')) return { el: a, url: a.href, file: /\.pdf$/i.test(clean(a.innerText)) ? clean(a.innerText) : '' };
+    const v = el.closest('embed,iframe,object');
+    const src = v && (v.getAttribute('src') || v.getAttribute('data') || '');
+    if (v && (PDF_URL.test(src) || (v.getAttribute('type') || '').toLowerCase() === 'application/pdf')) return { el: v, url: new URL(src, location.href).href };
+    return null;
+  };
+  const fileName = url => { try { return decodeURIComponent(new URL(url).pathname.split('/').pop() || 'document.pdf'); } catch (_) { return 'document.pdf'; } };
   document.addEventListener('click', e => {
     // B11: Enter in a form makes the browser "click" its submit button; that click has no pointer behind it
     if (e.detail === 0 && e.clientX === 0 && e.clientY === 0) return;
     const el = target(e); if (!el) return;
+    const doc = documentOf(el);
+    if (doc) {
+      const d = describe(doc.el);
+      send({ action: 'save_document', url: doc.url, ...d, describe: `save PDF ${doc.file || fileName(doc.url)}`.slice(0, 100) });
+      return;
+    }
     const t = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
     if ((t === 'input' && !['submit', 'button', 'reset', 'checkbox', 'radio', 'image'].includes(type)) || t === 'textarea' || t === 'select') return;
     send({ action: 'click', ...describe(el) });
@@ -218,11 +236,17 @@ class RecorderStartRequest(BaseModel):
     reuse_session: bool = True
 
 
+class ReplayStartRequest(BaseModel):
+    workflow_id: str = Field(pattern=r"^[0-9a-f-]{32,36}$")
+
+
 class RecorderStopRequest(BaseModel):
     # step index -> environment variable name holding the real value (for password-like fields)
     sensitive_env: dict[int, str] = Field(default_factory=dict)
     removed: list[int] = Field(default_factory=list)
     save_session: bool = True
+    # keep only the signed-in session (cookies and site storage, never the password); no workflow is created
+    sign_in_only: bool = False
 
 
 @dataclass
@@ -270,7 +294,7 @@ class RecorderSession:
 def step_from_capture(raw: dict[str, Any]) -> tuple[BrowserStep, bool, str]:
     """Turn a capture-script message into a BrowserStep. Values of sensitive fields are never kept."""
     action = raw.get("action")
-    if action not in {"click", "fill", "press", "select_option"}:
+    if action not in {"click", "fill", "press", "select_option", "save_document"}:
         raise ValueError("unsupported captured action")
     hints = " ".join(str(raw.get(k) or "") for k in ("hint", "label", "name", "placeholder", "test_id"))
     sensitive = bool(raw.get("sensitive")) or (action == "fill" and bool(_SENSITIVE_HINT.search(hints)))
@@ -289,6 +313,18 @@ def step_from_capture(raw: dict[str, Any]) -> tuple[BrowserStep, bool, str]:
         data["selector_candidates"] = candidates
     if action in {"fill", "select_option", "press"}:
         data["value"] = "" if (sensitive and action == "fill") else str(raw.get("value", ""))[:2000]
+    if action == "save_document":
+        sensitive = False
+        if re.match(r"^https?://", str(raw.get("url") or "")):
+            data["url"] = str(raw["url"])[:2000]
+        if raw.get("value"):
+            data["value"] = str(raw["value"])[:200]
+        if not any(k in data for k in ("test_id", "label", "placeholder", "selector", "role", "url")) and not candidates:
+            raise ValueError("captured document has no locator")
+        if not any(k in data for k in ("test_id", "label", "placeholder", "selector", "role")) and candidates:
+            data["selector"] = candidates[0]
+            data["selector_candidates"] = candidates[1:]
+        return BrowserStep(**data), False, str(raw.get("describe", ""))[:120]
     if not any(k in data for k in ("test_id", "label", "placeholder", "selector", "role")):
         if not candidates:
             raise ValueError("captured element has no locator")
@@ -321,12 +357,73 @@ def add_captured(steps: list[CapturedStep], new: CapturedStep) -> None:
     steps.append(new)
 
 
+def default_document_source(config: Any) -> str:
+    """The first document-intelligence intake (e.g. the supplier invoice inbox) with its defaults, as the
+    save_document step's value: "supplier_invoices?client_id=...&document_type=invoice"; "" when there is none."""
+    from urllib.parse import urlencode
+    documents = getattr(config, "documents", None)
+    triggers = list(getattr(documents, "triggers", []) or []) if documents and documents.enabled else []
+    if not triggers:
+        return ""
+    defaults = dict(getattr(triggers[0], "defaults", {}) or {})
+    return str(triggers[0].source) + (f"?{urlencode(defaults)}" if defaults else "")
+
+
+def document_target(value: str, triggers: list[Any]) -> tuple[str, Any, dict[str, str]]:
+    """Split a save_document value into (source, its trigger, hints); the trigger's defaults fill missing hints."""
+    from urllib.parse import parse_qsl
+    from .config import DOCUMENT_HINT_KEYS
+    source, _, query = (value or "").strip().partition("?")
+    trigger = next((t for t in triggers if t.source == source), None)
+    hints = {k: v for k, v in (getattr(trigger, "defaults", {}) or {}).items() if k in DOCUMENT_HINT_KEYS}
+    hints.update({k: v[:200] for k, v in parse_qsl(query) if k in DOCUMENT_HINT_KEYS and v})
+    return source, trigger, hints
+
+
+REPLAY_DIR = VIDEO_DIR / "replays"
+MAX_REPLAYS = 50
+_SIGNED_OUT_JS = "() => !!document.querySelector('input[type=password]:not([hidden])')"
+
+
+@dataclass
+class ReplayRun:
+    """One robot run of a saved workflow in a fresh browser that starts with the app's saved sign-in."""
+    run_id: str
+    workflow_id: str
+    platform: str
+    name: str
+    version: int
+    actor: str
+    session_used: bool
+    status: str = "running"            # running | passed | failed | signed_out
+    detail: str = ""
+    step: int = 0
+    steps_total: int = 0
+    current: str = ""
+    documents: list[dict[str, Any]] = field(default_factory=list)
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    video: bool = False
+    evidence_recorded: bool = False
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id, "workflow_id": self.workflow_id, "platform": self.platform, "name": self.name,
+            "version": self.version, "actor": self.actor, "session_used": self.session_used, "status": self.status,
+            "detail": self.detail, "step": self.step, "steps_total": self.steps_total, "current": self.current,
+            "documents": self.documents, "started_at": self.started_at, "finished_at": self.finished_at,
+            "video": self.video, "evidence_recorded": self.evidence_recorded,
+        }
+
+
 class RecorderManager:
     def __init__(self, runtime: Any, workflows: Any):
         self.runtime = runtime
         self.workflows = workflows
         self.sessions: dict[str, RecorderSession] = {}
         self._reaper: asyncio.Task | None = None
+        self.replays: dict[str, ReplayRun] = {}
+        self._replay_tasks: set[asyncio.Task] = set()
 
     def session_path(self, platform: str) -> Path:
         return SESSION_DIR / f"{platform}-session.json"
@@ -407,6 +504,8 @@ class RecorderManager:
         if session.closed or not isinstance(msg, dict):
             return
         try:
+            if msg.get("action") == "save_document" and not msg.get("value"):
+                msg = {**msg, "value": default_document_source(self.runtime.config)}
             step, sensitive, describe = step_from_capture(msg)
         except Exception:
             return
@@ -464,7 +563,22 @@ class RecorderManager:
         if 0 < index < len(session.steps):   # the opening goto stays
             session.steps.pop(index)
 
+    async def _save_state(self, session: RecorderSession) -> str:
+        path = self.session_path(session.platform)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        await session.context.storage_state(path=str(temporary))
+        temporary.chmod(0o600)
+        temporary.replace(path)
+        return str(path)
+
     async def stop(self, session: RecorderSession, body: RecorderStopRequest) -> dict[str, Any]:
+        if body.sign_in_only:
+            saved_state = await self._save_state(session)
+            await self.runtime.store.audit("platform", session.platform, "sign_in_saved", {"actor": session.actor})
+            await self._close(session)
+            return {"workflow": None, "sign_in_only": True, "platform": session.platform,
+                    "session_state": saved_state, "videos": 0}
         kept = [(i, s) for i, s in enumerate(session.steps) if i not in set(body.removed)]
         for i, s in kept:
             if s.sensitive and not _ENV_NAME.fullmatch(body.sensitive_env.get(i, "")):
@@ -473,18 +587,15 @@ class RecorderManager:
             raise HTTPException(status_code=422, detail="Record at least one action besides opening the page")
         saved_state = ""
         if body.save_session:
-            path = self.session_path(session.platform)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(".tmp")
-            await session.context.storage_state(path=str(temporary))
-            temporary.chmod(0o600)
-            temporary.replace(path)
-            saved_state = str(path)
+            saved_state = await self._save_state(session)
         recording = await self.workflows.start_recording(session.platform, session.name, session.actor, 2)
         for i, s in kept:
             await self.workflows.add_step(recording.session_id, s.step, sensitive_env=body.sensitive_env.get(i) if s.sensitive else None)
         # a recording needs at least one verification: check the page the person finished on
         final_url = getattr(session.page, "url", "")
+        # a saved PDF is fetched, not clicked, on replay: the robot is still on the page that links it
+        if kept and kept[-1][1].step.action == "save_document" and kept[-1][1].page_url:
+            final_url = kept[-1][1].page_url
         if final_url.startswith("http"):
             pattern = re.sub(r"\?.*$", "", final_url)
             await self.workflows.add_step(recording.session_id, BrowserStep(action="wait_for_url", url=pattern + "*"), verification=True)
@@ -530,6 +641,132 @@ class RecorderManager:
         self.sessions.pop(session.session_id, None)
         return kept
 
+    # ---- Run replay with the saved sign-in -------------------------------------------------------------
+    async def start_replay(self, workflow_id: str, actor: str) -> ReplayRun:
+        workflow = await self.workflows.get(workflow_id)
+        if workflow is None:
+            raise HTTPException(status_code=404, detail="Unknown workflow")
+        if any(r.status == "running" for r in self.replays.values()):
+            raise HTTPException(status_code=429, detail="A replay is already running; wait for it to finish")
+        if len([s for s in self.sessions.values() if not s.closed]) >= MAX_SESSIONS:
+            raise HTTPException(status_code=429, detail="Too many browsers are open; stop a recording first")
+        state = self.session_path(workflow.platform)
+        run = ReplayRun(
+            uuid.uuid4().hex, workflow.workflow_id, workflow.platform, workflow.name, workflow.version, actor,
+            session_used=state.exists(), steps_total=len(workflow.steps) + len(workflow.verify),
+        )
+        self.replays[run.run_id] = run
+        for old in sorted(self.replays.values(), key=lambda r: r.started_at)[:-MAX_REPLAYS]:
+            self.replays.pop(old.run_id, None)
+        task = asyncio.create_task(self._run_replay(run, workflow, state))
+        self._replay_tasks.add(task)
+        task.add_done_callback(self._replay_tasks.discard)
+        return run
+
+    def replay(self, run_id: str) -> ReplayRun:
+        run = self.replays.get(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Unknown replay")
+        return run
+
+    async def _run_replay(self, run: ReplayRun, workflow: Any, state: Path) -> None:
+        from playwright.async_api import async_playwright
+        from .adapters.playwright_browser import PlaywrightBase
+        from .config import BrowserConfig
+        video_tmp = VIDEO_TMP / f"replay-{run.run_id}"
+        playwright = browser = context = page = None
+        failure: Exception | None = None
+        status, detail = "failed", ""
+        try:
+            playwright = await async_playwright().start()
+            browser = await playwright.chromium.launch(headless=True)
+            context = await browser.new_context(
+                viewport=VIEWPORT, storage_state=str(state) if run.session_used else None,
+                record_video_dir=str(video_tmp), record_video_size=VIDEO_SIZE,
+            )
+            page = await context.new_page()
+            runner = PlaywrightBase(BrowserConfig(timeout_ms=30000), system=workflow.platform)
+
+            async def sink(content: bytes, filename: str, step: BrowserStep, source_url: str) -> None:
+                run.documents.append(await self._submit_document(run, workflow, content, filename, step, source_url))
+
+            runner.document_sink = sink
+            steps = [*workflow.steps, *workflow.verify]
+            for index, step in enumerate(steps, start=1):
+                run.step, run.current = index, _plain(step)
+                await runner._execute_steps(page, [step])
+        except Exception as exc:  # noqa: BLE001 - every failure becomes evidence, never a crash
+            failure = exc
+            signed_out = isinstance(exc, _auth_errors())
+            if not signed_out and page is not None:
+                with contextlib.suppress(Exception):
+                    signed_out = bool(await page.evaluate(_SIGNED_OUT_JS))
+            if signed_out:
+                status = "signed_out"
+                detail = (f"The saved sign-in for {run.platform} has expired or is missing. "
+                          "Use Record in browser once and sign in; the new sign-in is kept for replays.")
+            else:
+                detail = f"Step {run.step} ({run.current}): {_short_error(exc)}"
+        else:
+            status = "passed"
+            saved = f", {len(run.documents)} document(s) sent to document intelligence" if run.documents else ""
+            detail = f"All {run.steps_total} steps passed with the saved sign-in{saved}"
+        finally:
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    await context.close()
+            if page is not None and page.video is not None:
+                with contextlib.suppress(Exception):
+                    REPLAY_DIR.mkdir(parents=True, exist_ok=True)
+                    await page.video.save_as(str(REPLAY_DIR / f"{run.run_id}.webm"))
+                    run.video = True
+                    prune_videos(REPLAY_DIR, MAX_REPLAYS)
+            for obj, method in ((browser, "close"), (playwright, "stop")):
+                if obj is not None:
+                    with contextlib.suppress(Exception):
+                        await getattr(obj, method)()
+            shutil.rmtree(video_tmp, ignore_errors=True)
+            # only now (video saved) is the run reported finished: the console stops polling at that point
+            run.detail, run.finished_at, run.status = detail or run.detail, time.time(), status
+        # the run counts toward the release gate like any other replay evidence
+        try:
+            detail = f"Console replay {run.run_id[:8]} by {run.actor}: {run.detail}"[:4000]
+            await self.workflows.record_replay(run.workflow_id, run.status == "passed", detail)
+            run.evidence_recorded = True
+        except Exception as exc:  # noqa: BLE001 - e.g. an active workflow takes no more evidence
+            log.info("Replay %s not recorded as evidence: %s", run.run_id, exc)
+        with contextlib.suppress(Exception):
+            await self.runtime.store.audit("workflow", run.workflow_id, "console_replay", {
+                "run_id": run.run_id, "status": run.status, "actor": run.actor,
+                "session_used": run.session_used, "documents": len(run.documents),
+            })
+        if failure is not None:
+            log.info("Replay %s of %s/%s ended %s", run.run_id, run.platform, run.name, run.status)
+
+    async def _submit_document(
+        self, run: ReplayRun, workflow: Any, content: bytes, filename: str, step: BrowserStep, source_url: str,
+    ) -> dict[str, Any]:
+        from .models import BridgeEvent
+        control = getattr(self.runtime, "control_plane", None)
+        documents = self.runtime.config.documents
+        source, trigger, hints = document_target(
+            step.value or default_document_source(self.runtime.config),
+            list(documents.triggers) if documents.enabled else [],
+        )
+        record = {"file": filename, "bytes": len(content), "from": urlsplit_path(source_url), "source": source, **hints}
+        if control is None or trigger is None:
+            return {**record, "status": "kept", "detail": f"No document intake named {source or '(none)'}"}
+        if len(content) > self.runtime.config.documents.max_file_bytes:
+            raise ValueError(f"{filename} is larger than the document size limit")
+        reference, _ = control.document_repository.put(content)
+        stem = re.sub(r"\.pdf$", "", filename, flags=re.I)
+        event = BridgeEvent(
+            event_type=trigger.event_type, origin=source, source_record_id=f"{workflow.name}:{stem}",
+            source_version=run.run_id[:12], payload={"document_id": stem, "document_ref": reference, **hints},
+        )
+        job = await control.submit_document(event)
+        return {**record, "status": "submitted", "job_id": job.job_id, "document_id": job.document_id}
+
     async def _reap(self) -> None:
         while self.sessions:
             await asyncio.sleep(30)
@@ -563,6 +800,35 @@ def workflow_videos(workflow_id: str, directory: Path = VIDEO_DIR) -> list[Path]
     extra = [f for f in directory.glob(f"{workflow_id}_tab*.webm") if f.stem.rsplit("_tab", 1)[1].isdigit()]
     extra.sort(key=lambda f: int(f.stem.rsplit("_tab", 1)[1]))
     return ([first] if first.exists() else []) + extra
+
+
+_PLAIN = {
+    "goto": "open", "click": "click", "fill": "type into", "press": "press a key in", "select_option": "choose in",
+    "wait_for_selector": "wait for", "wait_for_url": "check the address", "wait_for_timeout": "wait",
+    "assert_text": "check the text", "screenshot": "screenshot", "save_document": "save the PDF",
+}
+
+
+def _plain(step: BrowserStep) -> str:
+    target = step.url if step.action in {"goto", "wait_for_url"} else (
+        step.label or step.name or step.placeholder or step.text or step.test_id or step.selector or step.url or "")
+    return f"{_PLAIN.get(step.action, step.action)} {target}".strip()[:160]
+
+
+def _short_error(exc: Exception) -> str:
+    text = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+    return text[:300]
+
+
+def _auth_errors() -> tuple[type[Exception], ...]:
+    from .adapters.base import AuthenticationError
+    return (AuthenticationError,)
+
+
+def urlsplit_path(address: str) -> str:
+    from urllib.parse import urlsplit
+    parts = urlsplit(address or "")
+    return f"{parts.netloc}{parts.path}"[:300]
 
 
 def create_recorder_router(runtime: Any, access: Any, workflows: Any, router: Any = None) -> Any:
@@ -612,6 +878,29 @@ def create_recorder_router(runtime: Any, access: Any, workflows: Any, router: An
         if not 1 <= part <= len(files):
             raise HTTPException(status_code=404, detail="No video kept for this workflow")
         return FileResponse(files[part - 1], media_type="video/webm", filename=f"{workflow_id}-{part}.webm")
+
+    replay_roles = Depends(access.require("developer", "operator"))
+
+    @router.post("/api/v1/replays", status_code=202)
+    async def start_replay(body: ReplayStartRequest, principal=replay_roles):
+        return (await manager.start_replay(body.workflow_id, access.actor(principal))).public()
+
+    @router.get("/api/v1/replays")
+    async def list_replays(workflow_id: str = "", principal=viewer_roles):
+        runs = sorted(manager.replays.values(), key=lambda r: r.started_at, reverse=True)
+        return {"items": [r.public() for r in runs if not workflow_id or r.workflow_id == workflow_id]}
+
+    @router.get("/api/v1/replays/{run_id}")
+    async def get_replay(run_id: str, principal=viewer_roles):
+        return manager.replay(run_id).public()
+
+    @router.get("/api/v1/replays/{run_id}/video")
+    async def replay_video(run_id: str, principal=viewer_roles):
+        run = manager.replay(run_id)
+        path = REPLAY_DIR / f"{run.run_id}.webm"
+        if not run.video or not path.exists():
+            raise HTTPException(status_code=404, detail="No video for this replay")
+        return FileResponse(path, media_type="video/webm", filename=f"replay-{run.run_id[:8]}.webm")
 
     @router.websocket("/api/v1/recorder/{session_id}/live")
     async def live(websocket: WebSocket, session_id: str):

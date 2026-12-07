@@ -8,9 +8,10 @@ import {
   LogOut, Play, Radio, Route, ScanSearch, SlidersHorizontal, UserRound,
 } from 'lucide-react'
 import { BridgeClient, demoControl, demoData, type AuthUser, type BridgeData, type ControlData, type Platform, type Workflow } from '@/lib/bridge-api'
-import ControlWorkspace, { type ControlView } from './ControlWorkspaces'
+import ControlWorkspace, { openRouteInDesigner, type ControlView } from './ControlWorkspaces'
 import BrowserRecorder from './Recorder'
 import './App.css'
+import { loadPeople, who } from './lib/people'
 
 type View = 'overview' | 'setup' | 'platforms' | 'workflows' | 'recovery' | ControlView
 type Toast = { message: string; tone: 'success' | 'error' }
@@ -125,7 +126,7 @@ function App() {
 
   async function establish(next: BridgeClient) {
     const identity = await next.me()
-    const [nextData, nextControl] = await Promise.all([next.load(), next.loadControl()])
+    const [nextData, nextControl] = await Promise.all([next.load(), next.loadControl(), loadPeople(next)])
     setClient(next)
     setUser(identity)
     setData(nextData)
@@ -236,7 +237,7 @@ function App() {
         </nav>
         <div className="sidebar-bottom">
           <div className="operator-label">{user?.auth_type === 'api_key' ? 'Operator identity' : 'Authenticated identity'}</div>
-          <label><span className="sr-only">Operator identity</span><input value={actor} onChange={(event) => setActor(event.target.value)} readOnly={!!user && user.auth_type !== 'api_key'} minLength={1} maxLength={200} /></label>
+          <label><span className="sr-only">Operator identity</span><input value={user && user.auth_type !== 'api_key' ? (user.name || who(actor)) : actor} onChange={(event) => setActor(event.target.value)} readOnly={!!user && user.auth_type !== 'api_key'} minLength={1} maxLength={200} /></label>
           {user && <div className="role-list"><UserRound size={13} />{user.roles.join(' · ')}</div>}
           <p>OIDC subjects are authoritative. API-key actor labels remain compatible with existing audits.</p>
           <button className="disconnect" onClick={() => void signOut()}>{user?.auth_type === 'api_key' ? <Unplug size={15} /> : <LogOut size={15} />}{user?.auth_type === 'api_key' ? 'Disconnect' : 'Sign out'}</button>
@@ -257,7 +258,7 @@ function App() {
           {view === 'overview' && <Overview data={data} setView={setView} />}
           {view === 'setup' && <Setup data={data} client={client} demo={demo} notify={notify} />}
           {view === 'platforms' && <Platforms data={data} actor={actor} action={action} />}
-          {view === 'workflows' && <Workflows data={data} actor={actor} action={action} demo={demo} client={client} />}
+          {view === 'workflows' && <Workflows data={data} actor={actor} action={action} demo={demo} client={client} onChanged={() => void refresh()} />}
           {view === 'recovery' && <Recovery data={data} client={client} actor={actor} action={action} demo={demo} />}
           {controlViews.has(view) && <ControlWorkspace view={view as ControlView} data={control} bridge={data} client={client} demo={demo} actor={actor} user={user} notify={notify} refresh={() => refreshControl()} />}
           {control.errors.length > 0 && controlViews.has(view) && <div className="control-errors"><CircleAlert size={15} />Some control-plane data could not be loaded. Check your assigned role and API logs.</div>}
@@ -314,7 +315,7 @@ function Overview({ data, setView }: { data: BridgeData; setView: (view: View) =
           <div className="route-node"><span>{route.source}</span><small>SOURCE</small></div>
           <div className="route-connection"><span /><div><ArrowRight size={17} /><small>{route.event_type}</small></div><span /></div>
           <div className="route-node target"><span>{route.target}</span><small>{route.operation}</small></div>
-          <button className="row-action" onClick={() => setView('platforms')} aria-label={`Inspect ${route.name}`}><ChevronRight size={18} /></button>
+          <button className="row-action" onClick={() => { openRouteInDesigner(route.name); setView('designer') }} aria-label={`Inspect ${route.name}`}><ChevronRight size={18} /></button>
         </div>)}</div>
         {!data.routes.length && <EmptyState icon={Network} title="No routes configured" text="Use Setup to define your first platforms and event route." action="Open setup" onAction={() => setView('setup')} />}
       </section>
@@ -367,7 +368,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="modal" role="dialog" aria-modal="true" aria-label={title}><div className="modal-heading"><h2>{title}</h2><button className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={20} /></button></div>{children}</section></div>
 }
 
-function Workflows({ data, actor, action, demo, client }: { data: BridgeData; actor: string; action: (path: string, body: unknown, success: string) => Promise<Record<string, unknown> | null>; demo: boolean; client: BridgeClient | null }) {
+function Workflows({ data, actor, action, demo, client, onChanged }: { data: BridgeData; actor: string; action: (path: string, body: unknown, success: string) => Promise<Record<string, unknown> | null>; demo: boolean; client: BridgeClient | null; onChanged: () => void }) {
   const [modal, setModal] = useState<'record' | 'import' | 'browser' | null>(null)
   // B10: keep the open window in step with the latest data (it used to keep the snapshot it was opened with)
   const [picked, setSelected] = useState<Workflow | null>(null)
@@ -389,7 +390,8 @@ function Workflows({ data, actor, action, demo, client }: { data: BridgeData; ac
     {modal === 'import' && <ImportModal data={data} actor={actor} action={action} onClose={() => setModal(null)} />}
     {selected && <Modal title={`${selected.platform}/${selected.name} · v${selected.version}`} onClose={() => setSelected(null)}>
       <div className="workflow-modal-status"><Badge tone={selected.status === 'active' ? 'green' : 'cyan'}>{statusLabels[selected.status]}</Badge><span>{selected.steps.length} actions · {selected.verify.length} verification steps</span></div>
-      <dl className="detail-grid"><div><dt>Created by</dt><dd>{selected.created_by}</dd></div><div><dt>Approved by</dt><dd>{selected.approved_by || 'Pending approval'}</dd></div><div><dt>Successful replays</dt><dd>{selected.successful_replays}/{selected.required_successful_replays}</dd></div><div><dt>Replay failures</dt><dd>{selected.replay_failures}</dd></div></dl>
+      <dl className="detail-grid"><div><dt>Created by</dt><dd>{who(selected.created_by)}</dd></div><div><dt>Approved by</dt><dd>{who(selected.approved_by, 'Pending approval')}</dd></div><div><dt>Successful replays</dt><dd>{selected.successful_replays}/{selected.required_successful_replays}</dd></div><div><dt>Replay failures</dt><dd>{selected.replay_failures}</dd></div></dl>
+      {client && !demo && <WorkflowReplay client={client} workflow={selected} onFinished={onChanged} />}
       {client && !demo && <WorkflowVideo client={client} workflowId={selected.workflow_id} />}
       <WorkflowSteps steps={selected.steps} verify={selected.verify} />
       {selected.last_replay_error && <div className="error-detail"><span>Last replay error</span><code>{selected.last_replay_error}</code></div>}
@@ -601,6 +603,7 @@ const ACTION_WORDS: Record<string, string> = {
   goto: 'Open', click: 'Click', fill: 'Type into', press: 'Press key in', select_option: 'Choose in',
   wait_for_selector: 'Wait for', wait_for_url: 'Wait until the address is', wait_for_timeout: 'Wait',
   assert_text: 'Check the page shows', screenshot: 'Take a screenshot',
+  save_document: 'Save the PDF from',
 }
 
 /** Where a recorded step acts, in plain words ("button “Log in”", "field “Email”"). */
@@ -613,6 +616,14 @@ function stepTarget(step: Record<string, unknown>): string {
   if (str('test_id')) return `test id ${str('test_id')}`
   if (str('selector')) return str('selector')
   return ''
+}
+
+/** "supplier_invoices?client_id=marina-desk-paper&document_type=invoice" -> "supplier_invoices · client marina-desk-paper · invoice" */
+function documentTarget(value: string): string {
+  const [source, query = ''] = value.split('?', 2)
+  const params = new URLSearchParams(query)
+  return [source, params.get('client_id') && `client ${params.get('client_id')}`, params.get('document_type'), params.get('profile_id') && `profile ${params.get('profile_id')}`]
+    .filter(Boolean).join(' · ')
 }
 
 function WorkflowSteps({ steps, verify }: { steps: Record<string, unknown>[]; verify: Record<string, unknown>[] }) {
@@ -628,11 +639,73 @@ function WorkflowSteps({ steps, verify }: { steps: Record<string, unknown>[]; ve
         <span className="wf-num">{index + 1}</span>
         <div><p>{check && <span className="wf-tag">Check</span>}<strong>{ACTION_WORDS[action] || action}</strong> {target && <span className="wf-target">{target}</span>}
           {action === 'wait_for_timeout' && step.timeout_ms ? ` ${Number(step.timeout_ms) / 1000} s` : ''}</p>
-          {value && <p className="wf-value">{action === 'press' ? 'Key' : 'Value'}: <code>{value}</code></p>}
+          {value && action === 'save_document' && <p className="wf-value">Sent to document intelligence: <code>{documentTarget(value)}</code></p>}
+          {value && action !== 'save_document' && <p className="wf-value">{action === 'press' ? 'Key' : 'Value'}: <code>{value}</code></p>}
           {fallbacks > 0 && <p className="wf-meta">{fallbacks} backup locator{fallbacks > 1 ? 's' : ''} if the page changes</p>}</div>
       </li>
     })}
   </ol></section>
+}
+
+type ReplayRun = {
+  run_id: string; status: 'running' | 'passed' | 'failed' | 'signed_out'; detail: string; step: number; steps_total: number
+  current: string; session_used: boolean; video: boolean; evidence_recorded: boolean; actor: string; started_at: number
+  documents: Array<{ file: string; bytes: number; from: string; source: string; status: string; job_id?: string; document_id?: string; detail?: string }>
+}
+
+const REPLAY_WORDS: Record<ReplayRun['status'], string> = {
+  running: 'Running', passed: 'Passed', failed: 'Failed', signed_out: 'Sign-in expired',
+}
+
+/** Run the saved workflow as the robot would: a fresh browser that starts with the app's saved sign-in. */
+function WorkflowReplay({ client, workflow, onFinished }: { client: BridgeClient; workflow: Workflow; onFinished: () => void }) {
+  const [run, setRun] = useState<ReplayRun | null>(null)
+  const [error, setError] = useState('')
+  const [video, setVideo] = useState('')
+  useEffect(() => {
+    let cancelled = false
+    client.request<{ items: ReplayRun[] }>(`/api/v1/replays?workflow_id=${workflow.workflow_id}`)
+      .then(result => { if (!cancelled && result.items[0]) setRun(result.items[0]) }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [client, workflow.workflow_id])
+  useEffect(() => {
+    if (!run || run.status !== 'running') return
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await client.request<ReplayRun>(`/api/v1/replays/${run.run_id}`)
+        setRun(next)
+        if (next.status !== 'running') onFinished()
+      } catch (exc) { setError(exc instanceof Error ? exc.message : String(exc)) }
+    }, 1200)
+    return () => window.clearInterval(timer)
+  }, [client, run, onFinished])
+  useEffect(() => {
+    let url = ''
+    setVideo('')
+    if (run && run.status !== 'running' && run.video) {
+      client.blob(`/api/v1/replays/${run.run_id}/video`).then(blob => { if (blob) { url = URL.createObjectURL(blob); setVideo(url) } }).catch(() => undefined)
+    }
+    return () => { if (url) URL.revokeObjectURL(url) }
+  }, [client, run?.run_id, run?.status, run?.video])
+  async function start() {
+    setError('')
+    try { setRun(await client.request<ReplayRun>('/api/v1/replays', { method: 'POST', body: JSON.stringify({ workflow_id: workflow.workflow_id }) })) }
+    catch (exc) { setError(exc instanceof Error ? exc.message : String(exc)) }
+  }
+  const running = run?.status === 'running'
+  const tone = run?.status === 'passed' ? 'good' : run?.status === 'running' ? 'busy' : 'bad'
+  return <section className="wf-replay" aria-label="Run replay">
+    <div className="wf-replay-head"><div><h3>Run replay</h3><p>The robot runs these steps in a fresh browser that starts with the sign-in saved for <strong>{workflow.platform}</strong>. No password is typed. The result counts as replay evidence.</p></div>
+      <button className="primary-button" onClick={() => void start()} disabled={running}>{running ? <LoaderCircle size={15} className="spin" /> : <Play size={15} />}{running ? 'Running…' : 'Run replay'}</button></div>
+    {error && <p className="wf-replay-error">{error}</p>}
+    {run && <div className={`wf-replay-run ${tone}`}>
+      <p className="wf-replay-status"><strong>{REPLAY_WORDS[run.status]}</strong>{running ? ` · step ${run.step} of ${run.steps_total}: ${run.current}` : ` · ${run.detail}`}</p>
+      <p className="wf-replay-meta">{run.session_used ? <><KeyRound size={13} />Started signed in with the saved sign-in</> : <><CircleAlert size={13} />No saved sign-in for this app</>}{run.evidence_recorded && <> · <Check size={13} />Recorded as replay evidence</>} · {who(run.actor)} · {formatTime(new Date(run.started_at * 1000).toISOString())}</p>
+      {run.documents.length > 0 && <ul className="wf-replay-docs">{run.documents.map((doc, index) => <li key={index}><FileCheck2 size={15} /><div><strong>{doc.file}</strong> <span>({Math.max(1, Math.round(doc.bytes / 1024))} KB from {doc.from})</span>
+        <p>{doc.status === 'submitted' ? <>Sent to document intelligence ({doc.source}) · job <code>{String(doc.job_id).slice(0, 12)}</code>. Check it on Documents → Jobs.</> : doc.detail}</p></div></li>)}</ul>}
+      {video && <video src={video} controls preload="metadata" playsInline />}
+    </div>}
+  </section>
 }
 
 /** The film of the recording session, kept with the workflow (one video per browser tab used). */
