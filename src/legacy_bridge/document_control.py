@@ -144,13 +144,14 @@ class DocumentControlMixin:
         return max(items, key=lambda item: item.version) if items else None
 
     async def activate_document_schema(
-        self, schema_id: str, actor: str, version: int | None = None,
+        self, schema_id: str, actor: str, version: int | None = None, *, admin: bool = False,
     ) -> DocumentSchema:
         async with self._document_policy_lock:
             schema = await self.get_document_schema(schema_id, version)
             if schema is None or schema.status != "draft":
                 raise ValueError("Document schema is not a draft")
-            if not actor or schema.created_by == actor:
+            self_approved = bool(actor) and schema.created_by == actor
+            if not actor or (self_approved and not (admin and self.runtime.config.documents.admin_self_approval)):
                 raise ValueError("Schema activation requires a different approver from its creator")
             items = await self.list("document_schema", DocumentSchema, 5000)
             for item in items:
@@ -160,7 +161,9 @@ class DocumentControlMixin:
             schema.status = "active"
             schema.approved_by = actor
             await self.put("document_schema", self._policy_key(schema.schema_id, schema.version), schema)
-        await self.audit("document_schema_activated", actor, schema_id, {"version": schema.version})
+        await self.audit("document_schema_activated", actor, schema_id, {
+            "version": schema.version, "self_approved": self_approved,
+        })
         await self.publish("document.schema_activated", reference_id=schema_id, detail=f"v{schema.version}")
         return schema
 
@@ -194,13 +197,14 @@ class DocumentControlMixin:
         return max(items, key=lambda item: item.version) if items else None
 
     async def activate_document_profile(
-        self, profile_id: str, actor: str, version: int | None = None,
+        self, profile_id: str, actor: str, version: int | None = None, *, admin: bool = False,
     ) -> DocumentMappingProfile:
         async with self._document_policy_lock:
             profile = await self.get_document_profile(profile_id, version)
             if profile is None or profile.status != "draft":
                 raise ValueError("Document mapping profile is not a draft")
-            if not actor or profile.created_by == actor:
+            self_approved = bool(actor) and profile.created_by == actor
+            if not actor or (self_approved and not (admin and self.runtime.config.documents.admin_self_approval)):
                 raise ValueError("Profile activation requires a different approver from its creator")
             items = await self.list("document_profile", DocumentMappingProfile, 5000)
             for item in items:
@@ -210,7 +214,9 @@ class DocumentControlMixin:
             profile.status = "active"
             profile.approved_by = actor
             await self.put("document_profile", self._policy_key(profile.profile_id, profile.version), profile)
-        await self.audit("document_profile_activated", actor, profile_id, {"version": profile.version})
+        await self.audit("document_profile_activated", actor, profile_id, {
+            "version": profile.version, "self_approved": self_approved,
+        })
         await self.publish("document.profile_activated", reference_id=profile_id, detail=f"v{profile.version}")
         return profile
 

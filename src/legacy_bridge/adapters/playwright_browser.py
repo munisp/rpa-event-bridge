@@ -5,6 +5,7 @@ import re
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urljoin, urlsplit
 
 from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
@@ -24,6 +25,24 @@ from ..observability import AUTH_FAILURES, HealthState
 from ..telemetry import increment, trace_attributes, traced_async
 
 jinja = SandboxedEnvironment(undefined=StrictUndefined, autoescape=False)
+
+# href of a link, src of <embed>/<iframe>, data of <object>; for anything else the nearest such element inside it
+_DOCUMENT_URL_JS = """el => {
+  const pick = n => n && (n.getAttribute('href') || n.getAttribute('src') || n.getAttribute('data') || '');
+  const own = pick(el.closest('a[href],embed[src],iframe[src],object[data]'));
+  if (own) return own;
+  return pick(el.querySelector('a[href*=".pdf" i],a[href*="download" i],embed[src],iframe[src],object[data]'));
+}"""
+_NESTED_PDF = re.compile(
+    r'(?:href|src|data)=["\']([^"\'#]*(?:\.pdf|/download/)[^"\'#]*)["\']', re.I,
+)
+
+
+def _document_name(disposition: str, address: str) -> str:
+    match = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", disposition or "", re.I)
+    name = unquote(match.group(1)) if match else unquote(Path(urlsplit(address).path).name)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "document"
+    return name if name.lower().endswith(".pdf") else f"{name}.pdf"
 
 
 def render(
@@ -88,6 +107,15 @@ class PlaywrightBase:
                 path = Path(render(step.path or "artifacts/step.png", event, mapped_record_id=mapped_record_id))
                 path.parent.mkdir(parents=True, exist_ok=True)
                 await page.screenshot(path=str(path), full_page=True)
+            elif step.action == "save_document":
+                content, filename, source_url = await self._fetch_document(page, step, url, timeout)
+                sink = getattr(self, "document_sink", None)
+                if sink is not None:
+                    await sink(content, filename, step, source_url)
+                else:
+                    path = Path(render(step.path or f"artifacts/documents/{filename}", event, mapped_record_id=mapped_record_id))
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(content)
 
     @staticmethod
     def _locator(page: Page, step: BrowserStep, fallback: str | None = None):
@@ -137,6 +165,48 @@ class PlaywrightBase:
         raise PermanentAdapterError(
             f"All {len(candidates)} locator candidates failed for {step.action}; workflow review required"
         ) from last_error
+
+    async def _document_url(self, page: Page, step: BrowserStep, url: str | None, timeout: int) -> str:
+        """Where the PDF lives: the link's href, an embedded viewer's src/data, or the recorded address."""
+        candidates: list[str | None] = [None, *step.selector_candidates]
+        has_locator = any(getattr(step, key) for key in ("selector", "role", "label", "text", "test_id", "placeholder"))
+        for candidate in candidates if (has_locator or step.selector_candidates) else []:
+            try:
+                locator = self._locator(page, step, candidate).first
+                await locator.wait_for(state="attached", timeout=min(timeout, 10000))
+                found = await locator.evaluate(_DOCUMENT_URL_JS)
+                if found:
+                    return urljoin(page.url, found)
+            except Exception:  # noqa: BLE001 - try the next locator, then the recorded address
+                continue
+        if url:
+            return urljoin(page.url, url)
+        raise PermanentAdapterError("save_document found no link or embedded document; workflow review required")
+
+    async def _fetch_document(
+        self, page: Page, step: BrowserStep, url: str | None, timeout: int
+    ) -> tuple[bytes, str, str]:
+        """Download the document with the browser's own cookies (the saved sign-in), never by clicking it,
+        so the robot's page stays where it is. A sign-in page instead of a PDF is reported as such."""
+        address = await self._document_url(page, step, url, timeout)
+        tried: set[str] = set()
+        for _ in range(2):
+            tried.add(address)
+            response = await page.context.request.get(address, timeout=timeout, max_redirects=5)
+            body = await response.body()
+            if response.ok and body[:5] == b"%PDF-":
+                return body, _document_name(response.headers.get("content-disposition", ""), response.url), response.url
+            # an attachment "view" page (e.g. Redmine /attachments/12) links to the real file: follow it once
+            text = body[:400000].decode("utf-8", "ignore") if b"<" in body[:200] else ""
+            if not response.ok or not text:
+                break
+            if re.search(r'type=["\']password["\']', text, re.I):
+                raise AuthenticationError("The page asked for a password: the saved sign-in has expired")
+            nested = next((urljoin(response.url, m) for m in _NESTED_PDF.findall(text) if urljoin(response.url, m) not in tried), None)
+            if nested is None:
+                break
+            address = nested
+        raise PermanentAdapterError(f"save_document did not receive a PDF from {urlsplit(address).path or address}")
 
     @staticmethod
     def _required(value: str | None, label: str) -> str:

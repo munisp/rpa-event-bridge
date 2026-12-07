@@ -204,3 +204,82 @@ async def test_platform_concurrency_limit_is_enforced():
         engine._apply_target(route(), event(), None) for _ in range(7)
     ])
     assert target.maximum == 2
+
+
+class _NoChangeOnSameValues(SimulatedAdapter):
+    """Like EspoCRM: saving the values a record already has changes nothing, not even its version."""
+
+    async def apply(self, operation, event, mapped_record_id=None):
+        record_id = mapped_record_id or event.source_record_id
+        current = self.records.get(record_id)
+        if current and all(current.get(k) == v for k, v in event.payload.items()):
+            self.apply_calls += 1
+            return ApplyResult(target_record_id=record_id, target_version=str(current["_version"]), receipt={})
+        return await super().apply(operation, event, mapped_record_id)
+
+
+async def test_unchanged_write_does_not_swallow_a_later_real_edit():
+    """B8: a write that changed nothing leaves no echo; a person later setting the
+    same values in the target must still be synced back."""
+    routes = [
+        route(),
+        route(name="salesforce_to_custom", source="salesforce", target="custom_app"),
+    ]
+    store, bus = InMemoryStateStore(), InMemoryEventBus()
+    custom = SimulatedAdapter("custom_app", "customer.changed")
+    salesforce = _NoChangeOnSameValues("salesforce", "customer.changed")
+    processing = ProcessingConfig()
+    adapters = {"custom_app": custom, "salesforce": salesforce}
+    publisher = SourcePublisher(adapters, routes, store, bus, processing)
+    engine = SyncEngine(store, bus, adapters, processing)
+    forward = "legacy.bridge.events.custom_app.customer.changed"
+    reverse = "legacy.bridge.events.salesforce.customer.changed"
+
+    custom.external_upsert("C-1", {"name": "Example", "status": "new"}, "1")
+    assert await publisher.poll_once("custom_app") == 1
+    await engine.process(routes[0], bus.queues[forward].get_nowait())
+    assert await publisher.poll_once("salesforce") == 0          # its own echo
+
+    # The source saves again with the same synced values: the target write changes nothing.
+    custom.external_upsert("C-1", {"name": "Example", "status": "new", "note": "x"}, "2")
+    assert await publisher.poll_once("custom_app") == 1
+    await engine.process(routes[0], bus.queues[forward].get_nowait())
+    assert await publisher.poll_once("salesforce") == 0          # nothing changed there
+
+    # A person edits the target, it syncs back, then they set it back by hand.
+    salesforce.external_upsert("C-1", {"name": "Example", "status": "qualified"}, "s2")
+    assert await publisher.poll_once("salesforce") == 1
+    await engine.process(routes[1], bus.queues[reverse].get_nowait())
+    assert custom.public_record("C-1")["status"] == "qualified"
+    assert await publisher.poll_once("custom_app") == 0          # echo of that write
+
+    salesforce.external_upsert("C-1", {"name": "Example", "status": "new"}, "s3")
+    assert await publisher.poll_once("salesforce") == 1          # B8: was 0 (taken for an echo)
+    await engine.process(routes[1], bus.queues[reverse].get_nowait())
+    assert custom.public_record("C-1")["status"] == "new"
+
+
+async def test_waits_for_reverse_delivery_before_creating_a_copy():
+    """B13: the back-route must not create a duplicate while the forward create is still saving its link."""
+    store = InMemoryStateStore()
+    bus = InMemoryEventBus()
+    custom = SimulatedAdapter("custom_app")
+    salesforce = SimulatedAdapter("salesforce")
+    engine = SyncEngine(store, bus, {"custom_app": custom, "salesforce": salesforce},
+                        ProcessingConfig(max_attempts=3, retry_base_seconds=0.001))
+    forward = route()
+    back = route(name="salesforce_to_custom", source="salesforce", target="custom_app", event_type="customer.changed")
+    # The forward delivery is claimed (creating the Salesforce record) but has not finished yet.
+    assert (await store.claim(forward, event(), 60)).acquired
+    echo = event(event_id="sf-1", origin="salesforce", source_record_id="SF-9")
+    outcome = await engine.process(back, echo)
+    assert outcome.action == "retry"
+    assert custom.apply_calls == 0
+    assert (await store.claim_status(back.name, "sf-1")) == "retry"
+    # Once the forward delivery is done and linked, the back-route updates the original record instead.
+    await store.record_mapping(forward, event(), ApplyResult(target_record_id="SF-9", target_version="1"))
+    await store.mark_completed(forward, event())
+    outcome = await engine.process(back, echo)
+    assert outcome.action == "ack"
+    assert custom.apply_calls == 1
+    assert "C-1" in custom.records and len(custom.records) == 1

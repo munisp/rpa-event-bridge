@@ -18,7 +18,7 @@ from .control_models import (
     FieldMapping, NotificationRule, ReconciliationFinding, ReconciliationRun,
 )
 from .mapping import mapping_preview
-from .models import BridgeEvent
+from .models import BridgeEvent, SystemName
 from .workflows import WorkflowService
 
 
@@ -80,7 +80,8 @@ class DocumentCorrection(BaseModel):
 
 
 class DocumentIntake(BaseModel):
-    source: Literal["custom_app", "salesforce"] = "custom_app"
+    # Any registered platform name; submit_document() still refuses a source with no document trigger.
+    source: SystemName = "custom_app"
     event_type: str = Field(default="document.uploaded", min_length=1, max_length=200)
     record_id: str = Field(min_length=1, max_length=200)
     version: str = Field(default="1", min_length=1, max_length=200)
@@ -180,8 +181,13 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
     approver = Depends(access.require("approver"))
 
     async def call(operation):
+        from pydantic import ValidationError
         try:
             return await operation
+        except ValidationError as exc:
+            # a ValueError subclass: bad input is a 422 with readable field problems, not a 409 conflict
+            problems = "; ".join(f"{'.'.join(str(p) for p in err['loc']) or 'body'}: {err['msg']}" for err in exc.errors())
+            raise HTTPException(status_code=422, detail=f"Invalid {exc.title}: {problems}") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -243,8 +249,11 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
         values["created_by"] = access.actor(principal, rule.created_by)
         if rule.channel in {"webhook", "slack", "teams"}:
             # Validate scheme/allowlist without sending or revealing a secret destination.
-            control.notifications._url(rule)
-        return (await control.save_notification_rule(**values)).model_dump(mode="json")
+            try:
+                control.notifications._url(rule)
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return (await call(control.save_notification_rule(**values))).model_dump(mode="json")
 
     @router.get("/notifications/deliveries", dependencies=[viewer])
     async def notification_deliveries():
@@ -262,6 +271,8 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
     @router.post("/actions/rules", dependencies=[developer])
     async def save_action_rule(rule: ActionRule, principal: Principal = developer):
         values = rule.model_dump(exclude={"created_by", "approved_by", "status"})
+        if "version" not in rule.model_fields_set:
+            values.pop("version", None)          # the model defaults to 1; a new draft takes the next free version
         item = await call(control.save_action_rule(access.actor(principal, rule.created_by), **values))
         return item.model_dump(mode="json")
 
@@ -312,8 +323,10 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
         return item.model_dump(mode="json")
 
     @router.get("/events", dependencies=[viewer])
-    async def live_events(after: int = 0, limit: int = 200):
-        items = await control.store.events(max(0, after), min(max(limit, 1), 500))
+    async def live_events(after: int = 0, limit: int = 200, latest: bool = False):
+        bounded = min(max(limit, 1), 500)
+        # latest=true: the newest events, newest first (the console's opening view); otherwise ascending after a cursor.
+        items = await (control.store.latest_events(bounded) if latest else control.store.events(max(0, after), bounded))
         return {"items": [item.model_dump(mode="json") for item in items]}
 
     @router.get("/events/stream", dependencies=[viewer])
@@ -353,7 +366,7 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
             raise HTTPException(status_code=422, detail="entry_point must be a versioned module:Class manifest reference")
         manifest["created_by"] = access.actor(principal, str(manifest.get("created_by", "")))
         # Registration stores metadata only. Connector code is never imported or executed by this endpoint.
-        return (await control.register_connector(**manifest)).model_dump(mode="json")
+        return (await call(control.register_connector(**manifest))).model_dump(mode="json")
 
     @router.get("/templates", dependencies=[viewer])
     async def templates():
@@ -446,6 +459,13 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
         )
         return (await call(control.submit_document(event))).model_dump(mode="json")
 
+    @router.get("/documents/triggers", dependencies=[viewer])
+    async def document_triggers():
+        """Which sources and event types the intake accepts (the console offers these as choices)."""
+        documents = runtime.config.documents
+        items = [item.model_dump(mode="json") for item in documents.triggers] if documents.enabled else []
+        return {"items": items}
+
     @router.get("/documents/jobs", dependencies=[viewer])
     async def document_jobs(status: str | None = None, limit: int = 500):
         items = await control.list_document_jobs(min(max(limit, 1), 5000))
@@ -474,7 +494,7 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
 
     @router.post("/documents/schemas/{schema_id}/activate", dependencies=[approver])
     async def activate_document_schema(schema_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
-        item = await call(control.activate_document_schema(schema_id, access.actor(principal, body.actor), body.version))
+        item = await call(control.activate_document_schema(schema_id, access.actor(principal, body.actor), body.version, admin=principal.is_admin))
         return item.model_dump(mode="json")
 
     @router.get("/documents/profiles", dependencies=[viewer])
@@ -491,7 +511,7 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
 
     @router.post("/documents/profiles/{profile_id}/activate", dependencies=[approver])
     async def activate_document_profile(profile_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
-        item = await call(control.activate_document_profile(profile_id, access.actor(principal, body.actor), body.version))
+        item = await call(control.activate_document_profile(profile_id, access.actor(principal, body.actor), body.version, admin=principal.is_admin))
         return item.model_dump(mode="json")
 
     @router.get("/documents/training/samples", dependencies=[viewer])

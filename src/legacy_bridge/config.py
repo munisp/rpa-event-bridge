@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .models import SystemName
 from .control_models import FieldMapping
@@ -45,6 +45,9 @@ class RouteConfig(BaseModel):
     mappings: list[FieldMapping] = Field(default_factory=list, max_length=500)
     conflict_policy: Literal["source_wins", "target_wins", "manual"] = "source_wins"
     allow_stale: bool = False
+    # Where reconciliation reads this route's records in the target app, when that differs from the target's own
+    # polled view (e.g. EspoCRM is watched on #Case, but countries_to_crm writes Accounts). Read on demand only.
+    reconcile_view: "PollConfig | None" = None
 
     @model_validator(mode="after")
     def validate_direction(self) -> "RouteConfig":
@@ -67,6 +70,9 @@ class BrowserStep(BaseModel):
         "wait_for_timeout",
         "assert_text",
         "screenshot",
+        # fetch the PDF a link or embedded viewer points to (with the page's sign-in) and hand it to
+        # document intelligence; `value` names the intake source (a documents.triggers source)
+        "save_document",
     ]
     selector: str | None = None
     selector_candidates: list[str] = Field(default_factory=list, max_length=10)
@@ -269,10 +275,23 @@ class AvailabilityConfig(BaseModel):
     synthetic_timeout_seconds: float = Field(default=45, gt=0)
 
 
+DOCUMENT_HINT_KEYS = ("client_id", "document_type", "schema_id", "profile_id")
+
+
 class DocumentTriggerConfig(BaseModel):
     source: SystemName
     event_type: str = "document.uploaded"
     result_event_type: str = "document.analyzed"
+    # what a document saved by a replayed workflow (save_document) is read as, unless the step says otherwise
+    defaults: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("defaults")
+    @classmethod
+    def known_defaults(cls, value: dict[str, str]) -> dict[str, str]:
+        unknown = set(value) - set(DOCUMENT_HINT_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown document defaults: {', '.join(sorted(unknown))}")
+        return value
 
 
 class DocumentSourceConfig(BaseModel):
@@ -308,6 +327,9 @@ class DocumentsConfig(BaseModel):
     input_dir: str = "artifacts/documents/input"
     output_dir: str = "artifacts/documents/results"
     repository_dir: str = "artifacts/documents/repository"
+    # An admin may activate a schema or client profile they created themselves (recorded as self-approved in the
+    # audit log). Off by default: everyone else still needs a different approver.
+    admin_self_approval: bool = False
     max_file_bytes: int = Field(default=52428800, ge=1024)
     max_pages: int = Field(default=200, ge=1, le=5000)
     min_text_chars: int = Field(default=200, ge=0)
@@ -513,3 +535,6 @@ def _expand_env(value: Any) -> Any:
 def load_config(path: str | Path) -> AppConfig:
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     return AppConfig.model_validate(_expand_env(raw))
+
+
+RouteConfig.model_rebuild()

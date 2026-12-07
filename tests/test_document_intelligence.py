@@ -420,6 +420,19 @@ async def test_api_intake_policy_secure_content_and_async_sdk(document_runtime, 
         })
         assert intake.status_code == 200, intake.text
         assert intake.json()["status"] == "queued"
+        triggers = await client.get("/api/v1/control/documents/triggers")
+        assert triggers.json()["items"] == [{"source": "custom_app", "event_type": "document.uploaded",
+                                             "result_event_type": "document.analyzed", "defaults": {}}]
+        # any registered platform name passes validation; one without a trigger is refused by the server
+        untriggered = await client.post("/api/v1/control/documents/intake", json={
+            "source": "supplier_invoices", "record_id": "C-NT", "event_id": "no-trigger",
+            "content_base64": base64.b64encode(document.read_bytes()).decode("ascii"),
+        })
+        assert untriggered.status_code != 200 and "No enabled document trigger" in untriggered.text
+        bad_name = await client.post("/api/v1/control/documents/intake", json={
+            "source": "Not A Name", "record_id": "C-BAD", "content_base64": "eA==",
+        })
+        assert bad_name.status_code == 422
         queued = document_runtime.bus.queues["legacy.bridge.events.custom_app.document.uploaded"].get_nowait()
         assert set(queued.payload) == {"document_id", "document_ref"}
         assert b"content_base64" not in queued.to_bytes()
@@ -470,3 +483,22 @@ def test_sync_sdk_submits_base64_without_putting_bytes_in_event_fields(tmp_path)
     body = json.loads(requests[0].content)
     assert base64.b64decode(body["content_base64"]) == document.read_bytes()
     assert body["document_ref"] == "" and "document_bytes" not in body
+
+
+async def test_admin_self_approval_only_when_switched_on(document_runtime):
+    control = document_runtime.control_plane
+    schema = await control.save_document_schema("owner", **invoice_schema().model_dump(exclude={"status", "created_by", "approved_by"}))
+    # off by default: even an admin needs a second person
+    with pytest.raises(ValueError, match="different approver"):
+        await control.activate_document_schema(schema.schema_id, "owner", admin=True)
+    document_runtime.config.documents.admin_self_approval = True
+    # a non-admin still cannot approve their own draft
+    with pytest.raises(ValueError, match="different approver"):
+        await control.activate_document_schema(schema.schema_id, "owner", admin=False)
+    active = await control.activate_document_schema(schema.schema_id, "owner", admin=True)
+    assert active.status == "active" and active.approved_by == "owner"
+    profile = await control.save_document_profile(
+        "owner", profile_id="self-approved", client_id="client-a", document_type="invoice",
+        aliases={"invoice_number": ["Client Reference"]},
+    )
+    assert (await control.activate_document_profile(profile.profile_id, "owner", admin=True)).status == "active"

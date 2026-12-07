@@ -194,6 +194,10 @@ class SyncEngine:
             mapped_record_id = previous.target_record_id if previous else await self.store.get_linked_record(
                 route.source, event.source_record_id, route.target
             )
+            if mapped_record_id is None and await self.store.delivery_in_flight(route.target, route.source):
+                # A delivery the other way between these two apps is still running. This record may be
+                # the one it just created, and its link is not saved yet: wait instead of making a copy.
+                raise PlatformCircuitOpen(route.target, "busy with a reverse delivery", 2.0 + random.random() * 2)
             started = time.monotonic()
             with TARGET_LATENCY.labels(route.name).time():
                 result = await self._apply_target(route, event, mapped_record_id)
@@ -389,6 +393,13 @@ class SourcePublisher:
                 event = event.filtered(owned_fields)
             previous = await self.store.get_snapshot(system, observation.record_id)
             if previous and previous.version == event.source_version and previous.fingerprint == event.fingerprint:
+                # The record is unchanged. If a bridge write of these same values is still
+                # waiting for its echo, that echo will never come (the write changed nothing),
+                # so clear it now; otherwise a person later setting these values would be
+                # taken for the echo and dropped (B8).
+                await self.store.consume_write_echo(
+                    system, observation.record_id, event.fingerprint, self.processing.echo_suppression_minutes
+                )
                 for ledger_route in ledger_routes:
                     await self._record(ledger_route, event, "duplicate")
                 await adapter.acknowledge(observation)

@@ -26,7 +26,7 @@ export interface BridgeData {
   capabilities: { version: string; workflow_replay: boolean; console: boolean; temporal: { enabled: boolean }; oidc?: boolean; notifications?: boolean; promotion?: boolean; capture_modes?: string[]; robot_modes?: string[] }
   counts: { event_count: number; transition_count: number }
 }
-export interface AuthUser { subject: string; roles: string[]; auth_type: string; csrf_token?: string }
+export interface AuthUser { subject: string; name?: string; roles: string[]; auth_type: string; csrf_token?: string }
 export type ControlRecord = Record<string, any>
 export interface LiveEvent {
   sequence: number; event_type: string; platform: string; route: string
@@ -39,6 +39,7 @@ export interface ControlData {
   findings: ControlRecord[]; sessions: ControlRecord[]; changes: ControlRecord[]
   documents: ControlRecord[]; documentJobs: ControlRecord[]; documentSchemas: ControlRecord[]
   documentProfiles: ControlRecord[]; trainingSamples: ControlRecord[]; documentEvaluations: ControlRecord[]
+  documentTriggers: ControlRecord[]
   actionRules: ControlRecord[]; actionRuns: ControlRecord[]; selectors: ControlRecord[]
   errors: string[]
 }
@@ -84,6 +85,24 @@ export class BridgeClient {
     return payload as T
   }
 
+  /** Fetch a file (e.g. a recording video) with the same sign-in as API calls; null when there is none. */
+  async blob(path: string): Promise<Blob | null> {
+    const headers = new Headers(this.headers(false))
+    headers.delete('X-CSRF-Token')
+    const response = await fetch(`${this.baseUrl}${path}`, { headers, credentials: 'include', cache: 'no-store' })
+    if (response.status === 404) return null
+    if (!response.ok) throw new Error(`${response.status}: could not load the file`)
+    return response.blob()
+  }
+
+  /** WebSocket address for a live API path (same host as the API). */
+  wsUrl(path: string) {
+    const base = this.baseUrl || window.location.origin
+    return base.replace(/^http/, 'ws') + path
+  }
+  /** First WebSocket message: API-key users authenticate here, never in the URL; Keycloak users use their cookie. */
+  wsHello(): Record<string, string> { return this.apiKey ? { api_key: this.apiKey } : {} }
+
   get<T = Record<string, any>>(path: string) { return this.request<T>(path) }
   post<T = Record<string, any>>(path: string, body: unknown = {}) {
     return this.request<T>(path, { method: 'POST', body: JSON.stringify(body) })
@@ -114,22 +133,27 @@ export class BridgeClient {
     const [platforms, routes, workflows, deadLetters, capabilities, counts] = await Promise.all([
       this.get<{ platforms: Platform[] }>('/api/v1/platforms'),
       this.get<{ routes: Route[] }>('/api/v1/routes'),
-      this.get<{ items: Workflow[] }>('/api/v1/workflows'),
+      this.get<{ items?: Workflow[]; workflows?: Workflow[] }>('/api/v1/workflows'),
       this.get<{ items: DeadLetter[] }>('/api/v1/dead-letters?limit=100'),
       this.get<BridgeData['capabilities']>('/api/v1/capabilities'),
       this.get<BridgeData['counts']>('/api/v1/event-counts'),
     ])
-    return { platforms: platforms.platforms, routes: routes.routes, workflows: workflows.items, deadLetters: deadLetters.items, capabilities, counts }
+    // GET /api/v1/platforms has no live circuit state; read each platform's circuit so the console shows real breakers.
+    const withCircuits = await Promise.all(platforms.platforms.map(async (platform) => {
+      try { return { ...platform, circuit: await this.get<NonNullable<Platform['circuit']>>(`/api/v1/platforms/${encodeURIComponent(platform.name)}/circuit`) } }
+      catch { return platform }
+    }))
+    return { platforms: withCircuits, routes: routes.routes, workflows: workflows.items ?? workflows.workflows ?? [], deadLetters: deadLetters.items, capabilities, counts }
   }
 
   async loadControl(): Promise<ControlData> {
     const queries: [keyof ControlData, string][] = [
       ['overview', '/overview'], ['preflights', '/preflights'], ['routes', '/routes'],
       ['tasks', '/tasks'], ['rules', '/notifications/rules'], ['deliveries', '/notifications/deliveries'],
-      ['events', '/events?limit=100'], ['connectors', '/connectors'], ['templates', '/templates'],
+      ['events', '/events?limit=100&latest=true'], ['connectors', '/connectors'], ['templates', '/templates'],
       ['runs', '/reconciliation/runs'], ['findings', '/reconciliation/findings'], ['sessions', '/sessions'],
       ['changes', '/changes'], ['documents', '/documents'], ['documentJobs', '/documents/jobs'],
-      ['documentSchemas', '/documents/schemas'], ['documentProfiles', '/documents/profiles'],
+      ['documentSchemas', '/documents/schemas'], ['documentProfiles', '/documents/profiles'], ['documentTriggers', '/documents/triggers'],
       ['trainingSamples', '/documents/training/samples'], ['documentEvaluations', '/documents/training/evaluations'],
       ['actionRules', '/actions/rules'], ['actionRuns', '/actions/runs'], ['selectors', '/selectors'],
     ]
@@ -235,6 +259,7 @@ export function demoControl(routes: Route[] = demoData.routes): ControlData {
       total: { value: 1840, raw_value: '$1,840.00', confidence: .71, status: 'invalid', evidence: { source_label: 'Amount payable', page: 2, method: 'vlm', excerpt: 'Amount payable $1,840.00', bounding_box: [390, 622, 557, 648] } },
     }, validation_issues: [{ field: 'total', code: 'SUM_MISMATCH', message: 'Expected 1680 from subtotal, tax but extracted 1840', severity: 'error' }, { field: 'invoice_date', code: 'LOW_CONFIDENCE', message: 'Field confidence is below the client review threshold', severity: 'warning' }], unmapped_labels: ['Customer reference'], alias_suggestions: {}, provenance: { total: { page: 2, source_label: 'Amount payable' } }, created_at: new Date().toISOString(), updated_at: new Date().toISOString() }],
     documentJobs: [{ job_id: 'job-demo-review', event_id: 'document-event-demo', document_id: 'invoice-1042', document_ref: 'a94a8fe5…', client_id: 'acme', document_type: 'invoice', schema_id: 'invoice-canonical', profile_id: 'acme-invoice', source: 'custom_app', source_record_id: 'CUS-1042', status: 'review_required', attempts: 1, review_id: 'document-demo', created_at: new Date(Date.now() - 180000).toISOString(), updated_at: new Date().toISOString() }, { job_id: 'job-demo-complete', event_id: 'document-event-complete', document_id: 'invoice-1039', client_id: 'northwind', document_type: 'invoice', schema_id: 'invoice-canonical', profile_id: 'acme-invoice', source: 'salesforce', source_record_id: 'CUS-1039', status: 'completed', attempts: 1, result_event_id: 'result-event-demo', created_at: new Date(Date.now() - 7200000).toISOString(), updated_at: new Date(Date.now() - 7100000).toISOString(), completed_at: new Date(Date.now() - 7100000).toISOString() }],
+    documentTriggers: [{ source: 'custom_app', event_type: 'document.uploaded', result_event_type: 'document.analyzed' }],
     documentSchemas: [{ schema_id: 'invoice-canonical', name: 'Canonical invoice', document_type: 'invoice', version: 2, status: 'active', created_by: 'integration-dev', approved_by: 'release-owner', created_at: new Date(Date.now() - 86400000).toISOString(), fields: [{ name: 'invoice_number', aliases: ['invoice no', 'bill number'], data_type: 'string', required: true }, { name: 'invoice_date', aliases: ['date of issue'], data_type: 'date', required: true }, { name: 'subtotal', aliases: ['net amount'], data_type: 'number', required: true, minimum: 0 }, { name: 'tax', aliases: ['vat', 'tax amount'], data_type: 'number', required: true, minimum: 0 }, { name: 'total', aliases: ['amount payable', 'grand total'], data_type: 'number', required: true, minimum: 0 }], cross_field_rules: [{ kind: 'sum_equals', fields: ['subtotal', 'tax'], target: 'total', tolerance: .01 }] }, { schema_id: 'invoice-canonical', name: 'Canonical invoice', document_type: 'invoice', version: 3, status: 'draft', created_by: 'integration-dev', approved_by: '', created_at: new Date().toISOString(), fields: [{ name: 'purchase_order', aliases: ['po number'], data_type: 'string', required: false }], cross_field_rules: [] }],
     documentProfiles: [{ profile_id: 'acme-invoice', client_id: 'acme', document_type: 'invoice', version: 1, status: 'active', created_by: 'integration-dev', approved_by: 'release-owner', created_at: new Date(Date.now() - 86400000).toISOString(), aliases: { invoice_number: ['Inv #'], total: ['Balance due'] }, required_fields: ['invoice_number', 'total'], date_formats: ['%d %b %Y'], examples: [{ excerpt: 'Inv # INV-1001 Balance due $420.00', fields: { invoice_number: 'INV-1001', total: 420 } }] }, { profile_id: 'acme-invoice', client_id: 'acme', document_type: 'invoice', version: 2, status: 'draft', based_on: 'document-demo', created_by: 'reviewer-demo', approved_by: '', created_at: new Date().toISOString(), aliases: { total: ['Amount payable'] }, required_fields: ['invoice_number', 'total'], date_formats: ['%d %b %Y'], examples: [] }],
     trainingSamples: [

@@ -20,7 +20,7 @@ class Reconciler:
         if isinstance(source, OutboxSourceAdapter) or isinstance(target, OutboxSourceAdapter):
             raise RuntimeError("Outbox adapters are event streams, not full-record views; use a Playwright/source view for reconciliation")
         source_rows = await source.fetch()
-        target_rows = await target.fetch()
+        target_rows = await fetch_target_rows(self.runtime, route)
         target_index = {row.record_id: row for row in target_rows}
         published: list[str] = []
         for observation in source_rows:
@@ -64,3 +64,14 @@ class Reconciler:
 
     def _target_fingerprint(self, target: Observation | None, fields: list[str]) -> str:
         return payload_fingerprint(self._project(target.payload, fields)) if target else "missing"
+
+
+async def fetch_target_rows(runtime, route):
+    """Rows of the route's target app; uses the route's reconcile_view when one is configured."""
+    target = runtime.sources[route.target]
+    view = getattr(route, "reconcile_view", None)
+    if view is not None:
+        from .adapters.playwright_browser import PlaywrightSourceAdapter
+        if isinstance(target, PlaywrightSourceAdapter):
+            return await PlaywrightSourceAdapter(target.config.model_copy(update={"poll": view}), route.target).fetch()
+    return await target.fetch()

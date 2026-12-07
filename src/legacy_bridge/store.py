@@ -64,6 +64,10 @@ class StateStore(ABC):
     ) -> str | None: ...
 
     @abstractmethod
+    async def delivery_in_flight(self, source_system: str, target_system: str, within_seconds: int = 120) -> bool:
+        """True while a delivery from source_system to target_system is claimed and unfinished."""
+
+    @abstractmethod
     async def get_snapshot(self, system: str, record_id: str) -> Snapshot | None: ...
 
     @abstractmethod
@@ -302,6 +306,19 @@ class InMemoryStateStore(StateStore):
     ) -> str | None:
         linked = self.links.get((source_system, source_record_id))
         return linked[1] if linked and linked[0] == target_system else None
+
+    async def delivery_in_flight(self, source_system: str, target_system: str, within_seconds: int = 120) -> bool:
+        now = utc_now()
+        since = now - timedelta(seconds=within_seconds)
+        async with self.lock:
+            for entry in self.event_ledger.values():
+                if (entry.transition != "processing" or entry.source != source_system
+                        or entry.target != target_system or entry.occurred_at < since):
+                    continue
+                claim = self.claims.get((entry.route_name, entry.event_id))
+                if claim and claim["status"] == "processing" and claim["lease_until"] > now:
+                    return True
+        return False
 
     async def get_snapshot(self, system: str, record_id: str) -> Snapshot | None:
         return self.snapshots.get((system, record_id))
@@ -855,6 +872,19 @@ class PostgresStateStore(StateStore):
             source_system, source_record_id, target_system,
         )
         return row["linked_id"] if row else None
+
+    async def delivery_in_flight(self, source_system: str, target_system: str, within_seconds: int = 120) -> bool:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """SELECT 1 FROM bridge_event_ledger l
+               JOIN bridge_claims c ON c.route_name=l.route_name AND c.event_id=l.event_id
+               WHERE l.source=$1 AND l.target=$2 AND l.transition='processing'
+                 AND l.occurred_at > now() - make_interval(secs => $3)
+                 AND c.status='processing' AND c.lease_until > now()
+               LIMIT 1""",
+            source_system, target_system, float(within_seconds),
+        )
+        return row is not None
 
     async def get_snapshot(self, system: str, record_id: str) -> Snapshot | None:
         assert self.pool is not None

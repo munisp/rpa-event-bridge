@@ -206,7 +206,8 @@ class ControlPlaneService(DocumentControlMixin, DocumentTrainingMixin, EventActi
         run = ReconciliationRun(run_id=str(uuid.uuid4()), route=route_name, actor=actor)
         try:
             source_rows = await self.runtime.sources[route.source].fetch()
-            target_rows = await self.runtime.sources[route.target].fetch()
+            from .reconcile import fetch_target_rows
+            target_rows = await fetch_target_rows(self.runtime, route)
             target_index = {row.record_id: row for row in target_rows}
             target_fields = [rule.target for rule in route.mappings] or route.fields
             seen_targets: dict[str, str] = {}
