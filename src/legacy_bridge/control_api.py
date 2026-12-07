@@ -18,7 +18,7 @@ from .control_models import (
     FieldMapping, NotificationRule, ReconciliationFinding, ReconciliationRun,
 )
 from .mapping import mapping_preview
-from .models import BridgeEvent
+from .models import BridgeEvent, SystemName
 from .workflows import WorkflowService
 
 
@@ -80,7 +80,8 @@ class DocumentCorrection(BaseModel):
 
 
 class DocumentIntake(BaseModel):
-    source: Literal["custom_app", "salesforce"] = "custom_app"
+    # Any registered platform name; submit_document() still refuses a source with no document trigger.
+    source: SystemName = "custom_app"
     event_type: str = Field(default="document.uploaded", min_length=1, max_length=200)
     record_id: str = Field(min_length=1, max_length=200)
     version: str = Field(default="1", min_length=1, max_length=200)
@@ -447,6 +448,13 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
             correlation_id=body.correlation_id or str(uuid.uuid4()), payload=payload,
         )
         return (await call(control.submit_document(event))).model_dump(mode="json")
+
+    @router.get("/documents/triggers", dependencies=[viewer])
+    async def document_triggers():
+        """Which sources and event types the intake accepts (the console offers these as choices)."""
+        documents = runtime.config.documents
+        items = [item.model_dump(mode="json") for item in documents.triggers] if documents.enabled else []
+        return {"items": items}
 
     @router.get("/documents/jobs", dependencies=[viewer])
     async def document_jobs(status: str | None = None, limit: int = 500):

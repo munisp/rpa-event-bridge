@@ -420,6 +420,19 @@ async def test_api_intake_policy_secure_content_and_async_sdk(document_runtime, 
         })
         assert intake.status_code == 200, intake.text
         assert intake.json()["status"] == "queued"
+        triggers = await client.get("/api/v1/control/documents/triggers")
+        assert triggers.json()["items"] == [{"source": "custom_app", "event_type": "document.uploaded",
+                                             "result_event_type": "document.analyzed"}]
+        # any registered platform name passes validation; one without a trigger is refused by the server
+        untriggered = await client.post("/api/v1/control/documents/intake", json={
+            "source": "supplier_invoices", "record_id": "C-NT", "event_id": "no-trigger",
+            "content_base64": base64.b64encode(document.read_bytes()).decode("ascii"),
+        })
+        assert untriggered.status_code != 200 and "No enabled document trigger" in untriggered.text
+        bad_name = await client.post("/api/v1/control/documents/intake", json={
+            "source": "Not A Name", "record_id": "C-BAD", "content_base64": "eA==",
+        })
+        assert bad_name.status_code == 422
         queued = document_runtime.bus.queues["legacy.bridge.events.custom_app.document.uploaded"].get_nowait()
         assert set(queued.payload) == {"document_id", "document_ref"}
         assert b"content_base64" not in queued.to_bytes()
