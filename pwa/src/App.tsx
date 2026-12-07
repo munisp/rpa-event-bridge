@@ -369,11 +369,13 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 
 function Workflows({ data, actor, action, demo, client }: { data: BridgeData; actor: string; action: (path: string, body: unknown, success: string) => Promise<Record<string, unknown> | null>; demo: boolean; client: BridgeClient | null }) {
   const [modal, setModal] = useState<'record' | 'import' | 'browser' | null>(null)
-  const [selected, setSelected] = useState<Workflow | null>(null)
+  // B10: keep the open window in step with the latest data (it used to keep the snapshot it was opened with)
+  const [picked, setSelected] = useState<Workflow | null>(null)
+  const selected = picked ? (data.workflows.find(item => item.workflow_id === picked.workflow_id) ?? picked) : null
   const [filter, setFilter] = useState('')
   const shown = data.workflows.filter((item) => `${item.platform} ${item.name} ${item.status}`.toLowerCase().includes(filter.toLowerCase()))
   async function transition(workflow: Workflow, status: 'approved' | 'canary' | 'active') {
-    const result = await action(`/api/v1/workflows/${workflow.workflow_id}/${status === 'approved' ? 'approve' : status}`, { actor }, `${workflow.name} ${status}`)
+    const result = await action(`/api/v1/workflows/${workflow.workflow_id}/${status === 'approved' ? 'approve' : status === 'active' ? 'activate' : status}`, { actor }, `${workflow.name} ${status}`)
     if (result && demo) setSelected(null)
   }
   return <>

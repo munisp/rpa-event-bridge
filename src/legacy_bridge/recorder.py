@@ -184,6 +184,8 @@ CAPTURE_SCRIPT = r"""
   };
   const send = msg => { try { window.__rpaRecord(msg); } catch (_) {} };
   document.addEventListener('click', e => {
+    // B11: Enter in a form makes the browser "click" its submit button; that click has no pointer behind it
+    if (e.detail === 0 && e.clientX === 0 && e.clientY === 0) return;
     const el = target(e); if (!el) return;
     const t = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase();
     if ((t === 'input' && !['submit', 'button', 'reset', 'checkbox', 'radio', 'image'].includes(type)) || t === 'textarea' || t === 'select') return;
@@ -306,6 +308,11 @@ def add_captured(steps: list[CapturedStep], new: CapturedStep) -> None:
         last = steps[-1]
         if last.step.action == "fill" and _same_target(last.step, new.step):
             steps[-1] = new
+            return
+        # B11: after fill + Enter the field reports a change again with the same value: not a new step
+        if (len(steps) >= 2 and last.step.action == "press" and _same_target(last.step, new.step)
+                and steps[-2].step.action == "fill" and _same_target(steps[-2].step, new.step)
+                and steps[-2].step.value == new.step.value):
             return
     if steps and new.step.action == "press" and len(steps) >= 2:
         prev = steps[-1]

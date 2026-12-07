@@ -104,3 +104,16 @@ def test_videos_listed_in_order_and_pruned(tmp_path):
     names = {f.name for f in tmp_path.glob("*.webm")}
     assert f"{wid}_tab2.webm" in names and "00000000-0000-0000-0000-000000000000.webm" in names
     assert removed == 3 and len([n for n in names if not n.startswith(wid)]) == 1
+
+
+def test_enter_does_not_record_the_field_twice():
+    from legacy_bridge.config import BrowserStep
+    steps = []
+    fill = lambda v: CapturedStep(BrowserStep(action="fill", label="Search", value=v), "Search")
+    add_captured(steps, CapturedStep(BrowserStep(action="goto", url="https://x.test/"), "open"))
+    add_captured(steps, fill("Lagos"))
+    add_captured(steps, CapturedStep(BrowserStep(action="press", label="Search", value="Enter"), "Search"))
+    add_captured(steps, fill("Lagos"))          # the change event after Enter: dropped
+    assert [s.step.action for s in steps] == ["goto", "fill", "press"]
+    add_captured(steps, fill("Abuja"))          # a real new value is kept
+    assert [s.step.value for s in steps][-1] == "Abuja"
