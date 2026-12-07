@@ -194,6 +194,10 @@ class SyncEngine:
             mapped_record_id = previous.target_record_id if previous else await self.store.get_linked_record(
                 route.source, event.source_record_id, route.target
             )
+            if mapped_record_id is None and await self.store.delivery_in_flight(route.target, route.source):
+                # A delivery the other way between these two apps is still running. This record may be
+                # the one it just created, and its link is not saved yet: wait instead of making a copy.
+                raise PlatformCircuitOpen(route.target, "busy with a reverse delivery", 2.0 + random.random() * 2)
             started = time.monotonic()
             with TARGET_LATENCY.labels(route.name).time():
                 result = await self._apply_target(route, event, mapped_record_id)

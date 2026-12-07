@@ -257,3 +257,29 @@ async def test_unchanged_write_does_not_swallow_a_later_real_edit():
     assert await publisher.poll_once("salesforce") == 1          # B8: was 0 (taken for an echo)
     await engine.process(routes[1], bus.queues[reverse].get_nowait())
     assert custom.public_record("C-1")["status"] == "new"
+
+
+async def test_waits_for_reverse_delivery_before_creating_a_copy():
+    """B13: the back-route must not create a duplicate while the forward create is still saving its link."""
+    store = InMemoryStateStore()
+    bus = InMemoryEventBus()
+    custom = SimulatedAdapter("custom_app")
+    salesforce = SimulatedAdapter("salesforce")
+    engine = SyncEngine(store, bus, {"custom_app": custom, "salesforce": salesforce},
+                        ProcessingConfig(max_attempts=3, retry_base_seconds=0.001))
+    forward = route()
+    back = route(name="salesforce_to_custom", source="salesforce", target="custom_app", event_type="customer.changed")
+    # The forward delivery is claimed (creating the Salesforce record) but has not finished yet.
+    assert (await store.claim(forward, event(), 60)).acquired
+    echo = event(event_id="sf-1", origin="salesforce", source_record_id="SF-9")
+    outcome = await engine.process(back, echo)
+    assert outcome.action == "retry"
+    assert custom.apply_calls == 0
+    assert (await store.claim_status(back.name, "sf-1")) == "retry"
+    # Once the forward delivery is done and linked, the back-route updates the original record instead.
+    await store.record_mapping(forward, event(), ApplyResult(target_record_id="SF-9", target_version="1"))
+    await store.mark_completed(forward, event())
+    outcome = await engine.process(back, echo)
+    assert outcome.action == "ack"
+    assert custom.apply_calls == 1
+    assert "C-1" in custom.records and len(custom.records) == 1
