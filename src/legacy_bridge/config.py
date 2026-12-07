@@ -308,6 +308,9 @@ class DocumentsConfig(BaseModel):
     input_dir: str = "artifacts/documents/input"
     output_dir: str = "artifacts/documents/results"
     repository_dir: str = "artifacts/documents/repository"
+    # An admin may activate a schema or client profile they created themselves (recorded as self-approved in the
+    # audit log). Off by default: everyone else still needs a different approver.
+    admin_self_approval: bool = False
     max_file_bytes: int = Field(default=52428800, ge=1024)
     max_pages: int = Field(default=200, ge=1, le=5000)
     min_text_chars: int = Field(default=200, ge=0)

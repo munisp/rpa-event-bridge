@@ -476,7 +476,7 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
 
     @router.post("/documents/schemas/{schema_id}/activate", dependencies=[approver])
     async def activate_document_schema(schema_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
-        item = await call(control.activate_document_schema(schema_id, access.actor(principal, body.actor), body.version))
+        item = await call(control.activate_document_schema(schema_id, access.actor(principal, body.actor), body.version, admin=principal.is_admin))
         return item.model_dump(mode="json")
 
     @router.get("/documents/profiles", dependencies=[viewer])
@@ -493,7 +493,7 @@ def create_control_router(runtime, access: AccessManager) -> APIRouter:
 
     @router.post("/documents/profiles/{profile_id}/activate", dependencies=[approver])
     async def activate_document_profile(profile_id: str, body: DocumentPolicyActivation, principal: Principal = approver):
-        item = await call(control.activate_document_profile(profile_id, access.actor(principal, body.actor), body.version))
+        item = await call(control.activate_document_profile(profile_id, access.actor(principal, body.actor), body.version, admin=principal.is_admin))
         return item.model_dump(mode="json")
 
     @router.get("/documents/training/samples", dependencies=[viewer])
